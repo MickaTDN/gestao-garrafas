@@ -13,6 +13,7 @@ internal static class ProgramTarget
     static readonly SecurityIdentifier Admin = new(WellKnownSidType.BuiltinAdministratorsSid, null);
     static readonly SecurityIdentifier SystemUser = new(WellKnownSidType.LocalSystemSid, null);
     static readonly SecurityIdentifier Users = new(WellKnownSidType.BuiltinUsersSid, null);
+    static readonly SecurityIdentifier OwnerRights = new("S-1-3-4");
     const string TrustedInstaller = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
     static string ProgramFiles => Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
     internal static string Default(string channel) => Path.Combine(ProgramFiles, "GestaoVertenteAveludada-" + channel);
@@ -104,6 +105,10 @@ internal static class ProgramTarget
         foreach (var sid in new[] { Admin, SystemUser, Users })
             acl.AddAccessRule(new FileSystemAccessRule(sid, sid.Equals(Users) ? FileSystemRights.ReadAndExecute : FileSystemRights.FullControl,
                 InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+        // A non-elevated token belonging to the owner of an extracted child must
+        // not acquire implicit WRITE_DAC. Elevated Administrators retain control.
+        acl.AddAccessRule(new FileSystemAccessRule(OwnerRights, FileSystemRights.ReadPermissions,
+            InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
         var directory = new DirectoryInfo(path);
         directory.Create(acl);
         CheckAcl(directory);

@@ -161,6 +161,8 @@ static class Program
         long packageBytes = next.GetProperty("files").EnumerateObject().Sum(entry => entry.Value.GetProperty("size").GetInt64());
         if (new DriveInfo(Path.GetPathRoot(program)!).AvailableFreeSpace < packageBytes + 256L * 1024 * 1024) throw new InstallerError(13);
         if (!existing) ProgramTarget.Create(program);
+        string releases = Path.Combine(program, "releases");
+        if (!Directory.Exists(releases)) ProgramTarget.Create(releases);
         ProgramTarget.Record(Channel, program);
         string selected;
         string version = next.GetProperty("version").GetString()!;

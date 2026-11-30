@@ -336,6 +336,13 @@ def main(directory):
     )
     assert json.loads((root / "installation.json").read_text())["version"] == "1.1.0"
     log("::notice::Native smoke: expected downgrade refusal verified (not a recovery failure)")
+    # Exact repair must replace damaged PROGRAM files without updating schema/data.
+    damaged = Path(read_state(root)["release"])
+    (damaged / "host/GVA.Native.exe").write_bytes(b"corrupt synthetic program file")
+    install("1.1.0", automatic_update=True)
+    assert Path(read_state(root)["release"]) != damaged
+    assert (damaged / "host/GVA.Native.exe").read_bytes() == b"corrupt synthetic program file"
+    health_http(root)
     # SQL roles are isolated; web cannot alter users' installation roles or enroll devices.
     app = json.loads((root / "secrets/app.json").read_text())
     import psycopg

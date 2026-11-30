@@ -227,12 +227,9 @@ def enable_autostart(root):
 
 
 def activate(root, *, demand=False):
-    if demand:
-        for _, name in enabled_services(root):
-            native(["sc.exe", "config", name, "start=", "demand"])
-    else:
-        enable_autostart(root)
     for kind, name in enabled_services(root):
+        mode = "demand" if demand else "auto" if kind == "postgres" else "delayed-auto"
+        native(["sc.exe", "config", name, "start=", mode])
         state = service_state(name)
         if state not in (2, 4):
             native(["sc.exe", "start", name])
