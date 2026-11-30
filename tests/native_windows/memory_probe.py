@@ -12,7 +12,15 @@ def sample_memory(label):
     class MemoryStatus(ctypes.Structure):
         _fields_ = [("length", wintypes.DWORD), ("load", wintypes.DWORD)] + [
             (field, ctypes.c_ulonglong)
-            for field in ("physical", "available", "page", "page_available", "virtual", "virtual_available", "extended")
+            for field in (
+                "physical",
+                "available",
+                "page",
+                "page_available",
+                "virtual",
+                "virtual_available",
+                "extended",
+            )
         ]
 
     done = threading.Event()
@@ -38,4 +46,7 @@ def sample_memory(label):
         read()
         if values:
             mib = 1024**2
-            print(f"Windows CI memory {label}: physical={values[0][0] // mib} MiB; minimum available={min(value[1] for value in values) // mib} MiB; samples={len(values)}", flush=True)
+            print(
+                f"Windows CI memory {label}: physical={values[0][0] // mib} MiB; minimum available={min(value[1] for value in values) // mib} MiB; samples={len(values)}",
+                flush=True,
+            )

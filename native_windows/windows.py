@@ -74,7 +74,10 @@ def free_port(port):
     with socket.socket() as sock:
         if os.name == "nt":
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        sock.bind(("127.0.0.1", port))
+        try:
+            sock.bind(("127.0.0.1", port))
+        except OSError as error:
+            raise UnsafeOperation(f"A porta local {port} está ocupada ou indisponível. Confirme a configuração da GVA.") from error
 
 
 def assert_service_ownership(*releases, expect_none=False):

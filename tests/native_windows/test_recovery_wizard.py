@@ -124,6 +124,7 @@ class RecoveryWizardTests(TestCase):
             yield calls
 
     def test_replacement_preserves_old_cluster_and_disables_machine_specific_publication(self):
+        (self.data / "secrets/backup-vault.dpapi").write_bytes(b"synthetic machine-bound vault")
         with self.boundaries():
             result = restore(
                 self.root,
@@ -143,6 +144,7 @@ class RecoveryWizardTests(TestCase):
         self.assertFalse((self.root / "activation-permit").exists())
         self.assertFalse((self.root / "runtime/wifi/approved").exists())
         self.assertFalse((self.root / "runtime/receiver/approved").exists())
+        self.assertFalse((self.root / "secrets/backup-vault.dpapi").exists())
 
     def test_interrupted_migration_is_preserved_if_new_recovery_fails(self):
         from native_windows.package import digest
@@ -189,6 +191,22 @@ class RecoveryWizardTests(TestCase):
         calls["activate"].assert_not_called()
         self.assertTrue((self.root / "maintenance.json").is_file())
         self.assertTrue(next(self.parent.glob("data-Preserved-*"), None).is_dir())
+
+    def test_preview_refuses_inadequate_space_before_touching_live_data(self):
+        from types import SimpleNamespace
+
+        from native_windows.recovery_wizard import preview
+
+        archive = self.parent / "backup.gvabackup"
+        archive.write_bytes(b"mock ciphertext")
+        with (
+            patch("native_windows.recovery_wizard.administrator"),
+            patch("native_windows.recovery_wizard.shutil.disk_usage", return_value=SimpleNamespace(free=0)),
+            self.assertRaisesRegex(UnsafeOperation, "Espaço insuficiente"),
+        ):
+            preview(self.root, self.release, self.manifest, {"archive": str(archive)})
+        self.assertFalse((self.root / "maintenance.json").exists())
+        self.assertTrue((self.root / "cluster/precious").is_file())
 
     def test_restore_and_activation_failure_restore_original_cluster_without_secret_diagnostics(
         self,

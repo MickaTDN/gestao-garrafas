@@ -57,7 +57,9 @@ def save(root, value):
     path = Path(root) / "secrets" / NAME
     refuse_reparse(path)
     encrypted = crypt(json.dumps({"schema": 1, **value}).encode())
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+    # Stage outside secrets/: the unattended backup service may snapshot it
+    # concurrently. Only the canonical machine-bound file is in that tree.
+    with tempfile.NamedTemporaryFile(dir=Path(root), prefix=".vault-", delete=False) as stream:
         temporary = Path(stream.name)
     try:
         protect(temporary)

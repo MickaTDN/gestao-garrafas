@@ -9,7 +9,6 @@ import os
 import shutil
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -360,12 +359,20 @@ def main(directory):
     # Reinstall matching code after uninstall, preserving the SAME cluster/data.
     # This is not a downgrade, migration or synthetic reseed.
     uninstaller = program / "Uninstall.exe"
-    run([uninstaller, "/S"], error_log=host_error)
-    for _ in range(60):
-        if not uninstaller.exists():
-            break
-        time.sleep(1)
-    time.sleep(1)
+
+    def uninstall_program(*, expected=0):
+        # NSIS normally launches a temporary copy and returns the launch status.
+        # The documented _?= switch keeps CI attached to the actual section.
+        # It is last and unquoted even though the path contains spaces.
+        host_error.unlink(missing_ok=True)
+        result = subprocess.run(
+            f'"{uninstaller}" /S _?={program}', executable=uninstaller, cwd=directory, timeout=480
+        )
+        if result.returncode != expected:
+            detail = host_error.read_text(encoding="utf-8-sig") if host_error.is_file() else "unavailable"
+            raise RuntimeError(f"Uninstaller exit={result.returncode}, expected={expected}; Host status: {detail}")
+
+    uninstall_program()
     assert json.loads((root / "installation.json").read_text())["uninstalled"] is True
     install("1.1.0", automatic_update=True)
     health_http(root)
@@ -426,7 +433,7 @@ def main(directory):
     view = preview(root, current_release, recovery_manifest, request)
     assert view["maintenance"] == "possibly-migrated"
     assert view["sha256"] == digest(encrypted)
-    run([uninstaller, "/S"], error_log=host_error, expect_failure=True)
+    uninstall_program(expected=1)
     with sample_memory("interrupted maintenance recovery"):
         outcome = restore(root, current_release, recovery_manifest, {
             **request, "token": view["token"], "confirmed": True,
@@ -440,12 +447,7 @@ def main(directory):
     with connection(root) as conn:
         assert conn.execute("SELECT sum(current_stock) FROM inventory_reference").fetchone()[0] == 33
     # Uninstaller removes only code/services; private state, keys and encrypted backups survive.
-    uninstall = program / "Uninstall.exe"
-    run([uninstall, "/S"], error_log=host_error)
-    for _ in range(30):
-        if not uninstall.exists():
-            break
-        time.sleep(1)
+    uninstall_program()
     assert (root / "cluster/PG_VERSION").read_text().strip() == "17"
     assert (root / "signing/signing.pem").read_bytes() == key_before
     assert encrypted.is_file()

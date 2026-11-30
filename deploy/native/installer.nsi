@@ -240,6 +240,7 @@ Section "Uninstall"
   SetRegView 64
   SetShellVarContext all
   InitPluginsDir
+  DetailPrint "A verificar os ficheiros do programa e a parar os serviços GVA…"
   ClearErrors
   ExecWait '"$INSTDIR\GVA.Native.exe" --uninstall "$PLUGINSDIR\cleanup.txt"' $Result
   ${If} ${Errors}

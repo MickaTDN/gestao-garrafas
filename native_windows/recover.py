@@ -63,7 +63,7 @@ def recover(root, release, manifest, request):
 
         for name in ("secrets", "signing", "tls"):
             if (data / name).exists():
-                shutil.copytree(data / name, root / name)
+                shutil.copytree(data / name, root / name, ignore=shutil.ignore_patterns("backup-vault.dpapi"))
         for name in (
             "recovery-public.pem",
             "package-policy.json",
@@ -81,7 +81,6 @@ def recover(root, release, manifest, request):
         state["uninstalled"] = False
         write_json(root / "installation.json", state)
         configure(root, release, create=True)
-        (root / "secrets/backup-vault.dpapi").unlink(missing_ok=True)
         prepare_acl(root)
         create_cluster(root)
         with (data / "database.dump").open("rb") as dump:

@@ -32,10 +32,13 @@ def cleanup_entries(program, trust):
                 continue
             files.append(relative)
             directories.update(parent for parent in path.parents if releases in parent.parents)
-    return [*(f"F{path}" for path in files), *(
-        f"D{path.relative_to(program)}"
-        for path in sorted(directories, key=lambda path: (-len(path.parts), str(path)))
-    )]
+    return [
+        *(f"F{path}" for path in files),
+        *(
+            f"D{path.relative_to(program)}"
+            for path in sorted(directories, key=lambda path: (-len(path.parts), str(path)))
+        ),
+    ]
 
 
 def remove_program(root, cleanup_list):
@@ -52,6 +55,8 @@ def remove_program(root, cleanup_list):
         assert_service_ownership(release)
         entries = cleanup_entries(program, root / "package-policy.json")
         uninstall()
-        write_json(root / "installation.json", {**state, "program_dir": str(program), "uninstalled": True})
+        write_json(
+            root / "installation.json", {**state, "program_dir": str(program), "uninstalled": True}
+        )
         with Path(cleanup_list).open("x", encoding="ascii", newline="\n") as stream:
             stream.write("\n".join(entries) + "\n")

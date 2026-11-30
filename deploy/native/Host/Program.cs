@@ -47,6 +47,7 @@ static class Program
             }
             if (args.Length == 1 && args[0] == "--maintenance") { Maintenance(); return 0; }
             if (args.Length == 2 && args[0] == "--wizard") return Wizard(args[1]);
+            if (args.Length == 1 && args[0] == "--uninstall") return 1;
             if (args.Length == 2 && args[0] == "--uninstall") {
                 string program = ProgramTarget.Installed(State, Channel);
                 if (!ProgramTarget.Same(program, Path.GetDirectoryName(Environment.ProcessPath!)!)) throw new InstallerError(15);
@@ -58,6 +59,8 @@ static class Program
         catch (Exception error)
         {
             if (args.Length > 0 && args[0] is "--preflight" or "--program-target" or "--uninstall")
+            {
+                WriteCiFailure(error);
                 return error switch {
                     InstallerError blocked => blocked.Code,
                     UnauthorizedAccessException => 14,
@@ -65,16 +68,22 @@ static class Program
                     IOException io when (io.HResult & 0xFFFF) is 39 or 112 => 13,
                     _ => 1,
                 };
+            }
             if (args.Length > 0 && args[0] == "--ci-wizard") {
-                if (Environment.GetEnvironmentVariable("RUNNER_TEMP") is string ci) {
-                    try { File.WriteAllText(Path.Combine(ci, "gva-native", "host-error.txt"), error is UserError ? error.Message : error.GetType().Name); }
-                    catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-                }
+                WriteCiFailure(error);
                 return 1;
             }
             MessageBox.Show("Não foi possível concluir a operação. Preserve os dados e contacte a informática.\n" + (error is UserError ? error.Message : error.GetType().Name), "Gestão Vertente Aveludada", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;
         }
+    }
+
+    static void WriteCiFailure(Exception error)
+    {
+        if (Channel != "synthetic" || Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true" ||
+            Environment.GetEnvironmentVariable("RUNNER_TEMP") is not string ci) return;
+        try { File.WriteAllText(Path.Combine(ci, "gva-native", "host-error.txt"), error is UserError ? error.Message : error.GetType().Name); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
     }
 
     sealed class InstallerError(int code) : Exception { internal int Code => code; }
@@ -126,7 +135,8 @@ static class Program
                 if (State.GetProperty("channel").GetString() != Channel || incoming < old) throw new InstallerError(12);
             } else if ((!Repair(next, manifestPath) && (uninstalled || old >= incoming)) || old < Version.Parse(next.GetProperty("minimum_version").GetString()!) || State.GetProperty("channel").GetString() != Channel) throw new InstallerError(11);
         }
-        if (Installed && !Interrupted) {
+        bool removedInstallation = Installed && State.TryGetProperty("uninstalled", out var removedState) && removedState.GetBoolean();
+        if (Installed && !Interrupted && !removedInstallation) {
             try {
                 string path = Path.Combine(Root, "secrets", "backup-vault.dpapi");
                 var file = new FileInfo(path);
@@ -153,6 +163,8 @@ static class Program
     static void SelectProgramTarget(string manifestPath, string requested)
     {
         var next = JsonDocument.Parse(File.ReadAllBytes(manifestPath)).RootElement;
+        string version = next.GetProperty("version").GetString()!;
+        if (!System.Text.RegularExpressions.Regex.IsMatch(version, @"\A(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}\z")) throw new InstallerError(11);
         string? fixedPath = Installed ? ProgramTarget.Installed(State, Channel) : ProgramTarget.Pending(Channel);
         string program = fixedPath ?? requested;
         if (!ProgramTarget.Same(program, requested)) throw new InstallerError(15);
@@ -165,7 +177,6 @@ static class Program
         if (!Directory.Exists(releases)) ProgramTarget.Create(releases);
         ProgramTarget.Record(Channel, program);
         string selected;
-        string version = next.GetProperty("version").GetString()!;
         try { selected = RetryTarget.Select(Root, program, version, Interrupted || Repair(next, manifestPath) || (!Installed && existing)); }
         catch (InvalidOperationException) { throw new InstallerError(15); }
         File.WriteAllText(Path.Combine(Path.GetDirectoryName(manifestPath)!, "release-name.txt"), selected);
@@ -254,7 +265,6 @@ static class Program
             MessageBox.Show("Há manutenção interrompida. A recuperação preserva a instalação e exige uma cópia autenticada anterior à atualização.", "Recuperação assistida", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return RecoveryWizard.Show(release, true, package) ? 20 : 1;
         }
-        if (InstallerAction(package) == "repair") return AutomaticUpdate(release, package, "repair");
         // Recovery has its own authenticated package gate and never bypasses it.
         if (!File.Exists(Path.Combine(Root, "installation.json")) || (State.TryGetProperty("uninstalled", out var removed) && removed.GetBoolean())) {
             using var choice = new Form { Text = "Gestão Vertente Aveludada", Width = 520, Height = 220, StartPosition = FormStartPosition.CenterScreen };
@@ -267,6 +277,7 @@ static class Program
             if (selected == DialogResult.Yes) return RecoveryWizard.Show(release, true, package) ? 0 : 1;
             if (selected != DialogResult.No) return 1;
         }
+        if (InstallerAction(package) == "repair") return AutomaticUpdate(release, package, "repair");
         Run(release, "verify", package: package); // No service/data changes before verification.
         bool updating = File.Exists(Path.Combine(Root, "installation.json"));
         if (updating && !(State.TryGetProperty("uninstalled", out var wasRemoved) && wasRemoved.GetBoolean()))
@@ -336,8 +347,9 @@ static class Program
 
     static int AutomaticUpdate(string release, string package, string action = "update")
     {
-        using var form = new Form { Text = "A atualizar Gestão Vertente Aveludada", Width = 600, Height = 230, StartPosition = FormStartPosition.CenterScreen };
-        var status = new Label { Dock = DockStyle.Top, Height = 100, Text = "A preparar uma cópia verificada e a atualizar. Aguarde…" };
+        bool repairing = action == "repair";
+        using var form = new Form { Text = repairing ? "Reposição do programa — Gestão Vertente Aveludada" : "A atualizar Gestão Vertente Aveludada", Width = 600, Height = 230, StartPosition = FormStartPosition.CenterScreen };
+        var status = new Label { Dock = DockStyle.Top, Height = 100, Text = repairing ? "A verificar a cópia e a repor o programa. Aguarde…" : "A preparar uma cópia verificada e a atualizar. Aguarde…" };
         var progress = new ProgressBar { Dock = DockStyle.Top, Style = ProgressBarStyle.Marquee, Visible = false };
         var operation = new Button { Visible = false };
         form.Controls.Add(progress); form.Controls.Add(status); form.Controls.Add(operation);
@@ -350,7 +362,7 @@ static class Program
                 () => Task.Run(() => Run(release, action, package: package)),
                 e => e is UserError ? e.Message : "Atualização interrompida. Preserve os dados e contacte a informática.");
             timer.Stop();
-            if (!complete) MessageBox.Show(form, status.Text, "Atualização não concluída", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            if (!complete) MessageBox.Show(form, status.Text, repairing ? "Reposição não concluída" : "Atualização não concluída", MessageBoxButtons.OK, MessageBoxIcon.Error);
             form.Close();
         };
         form.ShowDialog();

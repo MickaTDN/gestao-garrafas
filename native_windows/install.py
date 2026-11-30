@@ -152,7 +152,10 @@ def initial(root, release, manifest, request, trust_path):
         raise UnsafeOperation(
             "Escolha um ficheiro NOVO num suporte empresarial autorizado, fora da instalação."
         )
-    private, public = create_recovery_key(request["recovery_password"])
+    phrase = request["recovery_password"]
+    if not isinstance(phrase, str) or not 16 <= len(phrase) <= 1024:
+        raise UnsafeOperation("A frase de recuperação deve ter entre 16 e 1024 caracteres.")
+    private, public = create_recovery_key(phrase)
     for port in (request.get("db_port", 55432), request.get("http_port", 8765)):
         if type(port) is not int or not 1024 <= port <= 65535 or port in (55433, 8100, 8447):
             raise UnsafeOperation("Porta inválida.")
@@ -214,7 +217,6 @@ def initial(root, release, manifest, request, trust_path):
         from .backup_vault import bind_recovered
         from .portable import envelope
 
-        phrase = request["recovery_password"]
         portable = root / "secrets/recovery-envelope.json"
         write_json(portable, envelope(private, phrase, phrase, public))
         protect(portable, [("backup", "R")])

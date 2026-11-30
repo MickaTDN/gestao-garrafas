@@ -145,7 +145,7 @@ def matching_package(root, release, manifest, metadata):
             continue
         return package / "payload", verify(package, root / "package-policy.json")
     raise UnsafeOperation(
-        "Use o instalador exato que criou esta cópia: versão " + str(version(metadata.get("version")))
+        "Use o instalador exato que criou esta cópia: versão " + ".".join(map(str, version(metadata.get("version"))))
         + ", SHA-256 do manifesto " + str(package_hash) + ". Instalação preservada."
     )
 
@@ -353,7 +353,7 @@ def restore(root, release, manifest, request, trust_path):
             owns_journal = True
             for name in ("secrets", "signing", "tls", "runtime/web/documents"):
                 if (data / name).is_dir():
-                    shutil.copytree(data / name, root / name, dirs_exist_ok=True)
+                    shutil.copytree(data / name, root / name, ignore=shutil.ignore_patterns("backup-vault.dpapi"))
             for name in ("recovery-public.pem", "backup-policy.json", "publisher.json"):
                 if (data / name).is_file():
                     shutil.copyfile(data / name, root / name)
@@ -381,8 +381,6 @@ def restore(root, release, manifest, request, trust_path):
             }
             write_json(root / "installation.json", state)
             configure(root, release, create=not registered)
-            # Machine-bound vaults must never survive transfer to another host.
-            (root / "secrets/backup-vault.dpapi").unlink(missing_ok=True)
             prepare_acl(root)
             create_cluster(root)
             mark("recovery-database")
