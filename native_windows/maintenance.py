@@ -303,6 +303,7 @@ def backup(root, *, recovery_envelope=None, prune=True):
                 "version": state["version"],
                 "package_sha256": state["package_sha256"],
                 "channel": state["channel"],
+                "created_at": datetime.now(timezone.utc).isoformat(),
             },
             recovery_envelope=recovery_envelope,
         )
@@ -458,31 +459,23 @@ class UpdateActions:
         self.password = password
         self.private_pem = None
         if not recovery_key:
-            from .backup_vault import load
-            from .portable import envelope, unlock
+            from .backup_vault import recovery_material
 
             try:
-                value = load(root)
-                if value.get("password"):
-                    recovery = json.loads(
-                        (self.root / "secrets/recovery-envelope.json").read_text()
-                    )
-                    self.private_pem, self.password = unlock(recovery, value["password"])
-                else:
-                    self.private_pem, self.password = value["pem"].encode(), value["phrase"]
-                # Verify correspondence before stopping any service, not only decryption later.
-                envelope(
-                    self.private_pem,
-                    self.password,
-                    uuid.uuid4().hex,
-                    (self.root / "recovery-public.pem").read_bytes(),
-                )
+                self.private_pem, self.password = recovery_material(root)
             except Exception as error:
                 raise UnsafeOperation(
                     "Não foi possível preparar a atualização automática. Abra Cópias de segurança e configure novamente a frase original. Dados e serviços não foram alterados."
                 ) from error
         self.old = read_state(root)
         self.package_sha256 = digest(self.release.parent / "package.json")
+
+    def check_services(self, previous):
+        from .windows import assert_service_ownership
+
+        if previous != self.old:
+            raise UnsafeOperation("A instalação mudou durante a preparação; repita a atualização.")
+        assert_service_ownership(previous["release"])
 
     def disable(self):
         disable_all()
@@ -514,6 +507,7 @@ class UpdateActions:
             restore_check(self.root, plain)
         self.password = ""
         self.private_pem = None
+        return {"name": encrypted.name, "sha256": digest(encrypted)}
 
     def rollback_before_migration(self):
         # Called ONLY before entering migrate; no reverse migrations or restore over live data.
@@ -554,12 +548,15 @@ class UpdateActions:
         # until a separate activation permit is created, bound to the new release.
         (self.root / "activation-permit").write_text(str(self.release))
         try:
-            activate(self.root)
+            activate(self.root, demand=True)
             from .install import health_http
 
             health_http(self.root)
         finally:
             (self.root / "activation-permit").unlink(missing_ok=True)
+        from .windows import enable_autostart
+
+        enable_autostart(self.root)
 
 
 def grants(root):

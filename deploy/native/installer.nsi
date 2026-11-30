@@ -4,6 +4,7 @@ Unicode true
 !include "x64.nsh"
 !include "WinVer.nsh"
 !include "FileFunc.nsh"
+!include "TextFunc.nsh"
 !include "WinMessages.nsh"
 !ifndef Version
   !error "Version required"
@@ -40,6 +41,8 @@ VIAddVersionKey "LegalCopyright" "Copo com Vida"
 !define MUI_WELCOMEPAGE_TEXT "Instala Python privado, PostgreSQL 17, aplicação e backups. Guarda dados separados do programa. Requer informática para serviços e NTFS. Não altera DNS ou firewall. Canal ${Channel}; os pacotes synthetic servem apenas para dados fictícios."
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW WelcomeShow
 !insertmacro MUI_PAGE_WELCOME
+!define MUI_PAGE_CUSTOMFUNCTION_PRE ProgramDirectoryShow
+!insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
@@ -49,11 +52,61 @@ Var Result
 Var Arguments
 Var CIRequest
 Var ReleaseName
+Function ProgramDirectoryShow
+  IfFileExists "$PLUGINSDIR\program-fixed.txt" 0 +2
+  Abort
+FunctionEnd
 Function WelcomeShow
   GetDlgItem $0 $HWNDPARENT 1
   SendMessage $0 ${WM_SETTEXT} 0 "STR:Instalar"
 FunctionEnd
+Function ShowFailure
+  ${Switch} $Result
+    ${Case} 10
+      StrCpy $1 "O cofre de cópias está ausente, danificado ou inacessível. Abra Cópias de segurança e configure a frase original antes de atualizar."
+      ${Break}
+    ${Case} 11
+      StrCpy $1 "O pacote não é compatível ou a assinatura não é autorizada. Confirme a versão, o canal e a origem do instalador."
+      ${Break}
+    ${Case} 12
+      StrCpy $1 "Há manutenção interrompida. Mantenha os serviços parados e use a recuperação com o instalador exato da cópia."
+      ${Break}
+    ${Case} 13
+      StrCpy $1 "Espaço livre insuficiente para concluir em segurança. Preserve os dados e reserve espaço para o programa, cópias e restauro."
+      ${Break}
+    ${Case} 14
+      StrCpy $1 "Acesso recusado ou pasta de programa insegura. Confirme as permissões e escolha uma pasta local NTFS protegida."
+      ${Break}
+    ${Case} 15
+      StrCpy $1 "Conflito com uma instalação, serviço ou destino existente. Preserve os ficheiros e contacte a informática."
+      ${Break}
+    ${Case} 16
+      StrCpy $1 "O instalador de produção exige pelo menos 16 GB de RAM."
+      ${Break}
+    ${Default}
+      StrCpy $1 "Não foi possível concluir a operação. Preserve os dados e contacte a informática."
+  ${EndSwitch}
+  DetailPrint "$1"
+  MessageBox MB_OK|MB_ICONSTOP "$1" /SD IDOK
+  SetErrorLevel $Result
+FunctionEnd
 Function .onInit
+  StrCpy $CIRequest ""
+!if "${Channel}" == "synthetic"
+  ${If} ${Silent}
+    ReadEnvStr $0 "GITHUB_ACTIONS"
+    ${If} $0 == "true"
+      ReadEnvStr $CIRequest "GVA_CI_REQUEST"
+      ${GetParameters} $0
+      ${GetOptions} $0 "/CITestRequest=" $CIRequest
+    ${EndIf}
+  ${EndIf}
+!endif
+  ${If} ${Silent}
+  ${AndIf} $CIRequest == ""
+    SetErrorLevel 1
+    Abort
+  ${EndIf}
   System::Call 'kernel32::CreateMutexW(p 0, i 0, w "Global\GVA.Install.${Channel}") p .r0 ?e'
   Pop $1
   ${If} $0 == 0
@@ -79,10 +132,38 @@ Function .onInit
   File /oname=GVA.Native.exe "${Bundle}\payload\host\GVA.Native.exe"
   File /oname=package.json "${Bundle}\package.json"
   File /oname=package.sig "${Bundle}\package.sig"
+  ClearErrors
   ExecWait '"$PLUGINSDIR\GVA.Native.exe" --preflight "$PLUGINSDIR\package.json" "$EXEPATH"' $Result
+  ${If} ${Errors}
+    StrCpy $Result 1
+  ${EndIf}
   ${If} $Result != 0
+    Call ShowFailure
+    Abort
+  ${EndIf}
+  StrCpy $INSTDIR ""
+  FileOpen $0 "$PLUGINSDIR\program-path.txt" r
+  FileRead $0 $INSTDIR
+  FileClose $0
+  StrCmp $INSTDIR "" 0 +3
     SetErrorLevel 1
-    Abort "Pacote antigo, incompatível ou sem assinatura autorizada. Dados conservados."
+    Abort "Destino não validado."
+  ${If} $CIRequest != ""
+    ReadEnvStr $1 "GVA_CI_PROGRAM"
+    ${If} $1 != ""
+      StrCpy $INSTDIR $1
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+Section "Instalar ou atualizar"
+  ClearErrors
+  ExecWait '"$PLUGINSDIR\GVA.Native.exe" --program-target "$PLUGINSDIR\package.json" "$INSTDIR"' $Result
+  ${If} ${Errors}
+    StrCpy $Result 1
+  ${EndIf}
+  ${If} $Result != 0
+    Call ShowFailure
+    Abort
   ${EndIf}
   FileOpen $0 "$PLUGINSDIR\release-name.txt" r
   FileRead $0 $ReleaseName
@@ -90,33 +171,35 @@ Function .onInit
   StrCmp $ReleaseName "" 0 +3
     SetErrorLevel 1
     Abort "Destino não validado."
-FunctionEnd
-Section "Instalar ou atualizar"
-  StrCmp $INSTDIR "$PROGRAMFILES64\GestaoVertenteAveludada-${Channel}" +3
-    SetErrorLevel 1
-    Abort "Use a pasta de programa protegida definida pelo instalador."
   IfFileExists "$INSTDIR\releases\$ReleaseName\*.*" 0 +3
     SetErrorLevel 1
     Abort "Não se substituem versões já instaladas."
   SetOutPath "$INSTDIR\releases\$ReleaseName"
   File /r "${Bundle}\*"
-  SetOutPath "$INSTDIR"
-  File "${Bundle}\payload\host\GVA.Native.exe"
   StrCpy $Arguments '--wizard "$INSTDIR\releases\$ReleaseName"'
 !if "${Channel}" == "synthetic"
-  ReadEnvStr $Result "GITHUB_ACTIONS"
-  ReadEnvStr $CIRequest "GVA_CI_REQUEST"
-  ${GetParameters} $0
-  ${GetOptions} $0 "/CITestRequest=" $CIRequest
   ${If} $CIRequest != ""
     StrCpy $Arguments '--ci-wizard "$INSTDIR\releases\$ReleaseName" "$CIRequest"'
   ${EndIf}
 !endif
+  ClearErrors
   ExecWait '"$INSTDIR\releases\$ReleaseName\payload\host\GVA.Native.exe" $Arguments' $Result
+  ${If} ${Errors}
+    StrCpy $Result 1
+    Call ShowFailure
+    Abort
+  ${EndIf}
+  ${If} $Result == 20
+    ; Assisted recovery has reactivated the exact original package. Existing
+    ; shortcuts, protocol handlers and uninstall registration belong to it.
+    Goto installer_done
+  ${EndIf}
   ${If} $Result != 0
     SetErrorLevel 1
     Abort "Operação incompleta. Dados conservados; contacte a informática. Não inicie código antigo após migrações."
   ${EndIf}
+  SetOutPath "$INSTDIR"
+  File "${Bundle}\payload\host\GVA.Native.exe"
   CreateDirectory "$SMPROGRAMS\Gestão Vertente Aveludada (${Channel})"
   CreateShortcut "$DESKTOP\Gestão Vertente Aveludada (${Channel}).lnk" "$INSTDIR\GVA.Native.exe"
   CreateShortcut "$SMPROGRAMS\Gestão Vertente Aveludada (${Channel})\Gestão Vertente Aveludada.lnk" "$INSTDIR\GVA.Native.exe"
@@ -133,6 +216,8 @@ Section "Instalar ou atualizar"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\GVA-${Channel}" "DisplayVersion" "${Version}"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\GVA-${Channel}" "UninstallString" '$\"$INSTDIR\Uninstall.exe$\"'
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\GVA-${Channel}" "DisplayIcon" "$INSTDIR\GVA.Native.exe"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\GVA-${Channel}" "InstallLocation" "$INSTDIR"
+  installer_done:
 SectionEnd
 Function un.onInit
   System::Call 'kernel32::CreateMutexW(p 0, i 0, w "Global\GVA.Install.${Channel}") p .r0 ?e'
@@ -145,22 +230,51 @@ Function un.onInit
     SetErrorLevel 1
     Abort "Há instalação/manutenção em curso."
   ${EndIf}
+  SetRegView 64
+  ReadRegStr $INSTDIR HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\GVA-${Channel}" "InstallLocation"
+  ${If} $INSTDIR == ""
+    StrCpy $INSTDIR "$PROGRAMFILES64\GestaoVertenteAveludada-${Channel}"
+  ${EndIf}
 FunctionEnd
 Section "Uninstall"
   SetRegView 64
   SetShellVarContext all
-  ExecWait '"$INSTDIR\GVA.Native.exe" --uninstall' $Result
-  ${If} $Result != 0
+  InitPluginsDir
+  DetailPrint "A verificar os ficheiros do programa e a parar os serviços GVA…"
+  ClearErrors
+  ExecWait '"$INSTDIR\GVA.Native.exe" --uninstall "$PLUGINSDIR\cleanup.txt"' $Result
+  ${If} ${Errors}
+  ${OrIf} $Result != 0
     SetErrorLevel 1
     Abort "Não foi possível parar os serviços; desinstalação interrompida."
   ${EndIf}
-  ; Only immutable installed PROGRAM code; NEVER ProgramData, cluster or backups.
-  RMDir /r "$INSTDIR\releases"
+  ; Paths come from inventories verified by the elevated Host. Empty directories
+  ; only: unrelated files and interrupted extraction remnants stay in place.
+  FileOpen $0 "$PLUGINSDIR\cleanup.txt" r
+  IfErrors cleanup_done
+  cleanup_read:
+    ClearErrors
+    FileRead $0 $1
+    IfErrors cleanup_close
+    ${TrimNewLines} $1 $1
+    StrCpy $2 $1 1
+    StrCpy $1 $1 "" 1
+    ${If} $2 == "F"
+      Delete "$INSTDIR\$1"
+    ${ElseIf} $2 == "D"
+      RMDir "$INSTDIR\$1"
+    ${EndIf}
+    Goto cleanup_read
+  cleanup_close:
+    FileClose $0
+  cleanup_done:
   Delete "$INSTDIR\GVA.Native.exe"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
   Delete "$DESKTOP\Gestão Vertente Aveludada (${Channel}).lnk"
-  RMDir /r "$SMPROGRAMS\Gestão Vertente Aveludada (${Channel})"
+  Delete "$SMPROGRAMS\Gestão Vertente Aveludada (${Channel})\Gestão Vertente Aveludada.lnk"
+  Delete "$SMPROGRAMS\Gestão Vertente Aveludada (${Channel})\Manutenção.lnk"
+  RMDir "$SMPROGRAMS\Gestão Vertente Aveludada (${Channel})"
   DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\GVA-${Channel}"
   DeleteRegKey HKLM "Software\Classes\gva-backup-${Channel}"
   DeleteRegKey HKLM "Software\Classes\gva-recover-${Channel}"

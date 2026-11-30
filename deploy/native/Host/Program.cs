@@ -32,12 +32,14 @@ static class Program
         {
             if (args.Length == 3 && args[0] == "--ci-wizard")
             {
-                if (Channel != "synthetic") throw new UserError("Apenas validação sintética na CI.");
+                if (Channel != "synthetic" || Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true") throw new UserError("Apenas validação sintética na CI.");
                 var requestData = JsonDocument.Parse(File.ReadAllText(args[2])).RootElement;
-                string action = requestData.TryGetProperty("archive", out _) ? "recover" : File.Exists(Path.Combine(Root, "installation.json")) ? "update" : "install";
-                return Run(Path.Combine(args[1], "payload"), action, args[2], args[1]);
+                string action = requestData.TryGetProperty("archive", out _) ? "recover" : InstallerAction(args[1]);
+                try { return Run(Path.Combine(args[1], "payload"), action, args[1], requestData); }
+                finally { File.Delete(args[2]); }
             }
             if (args.Length == 3 && args[0] == "--preflight") { Preflight(args[1], args[2]); return 0; }
+            if (args.Length == 3 && args[0] == "--program-target") { SelectProgramTarget(args[1], args[2]); return 0; }
             if (args.Length == 1 && (args[0] == "--backup-wizard" || args[0] == "--recovery-wizard")) {
                 bool admin = new System.Security.Principal.WindowsPrincipal(System.Security.Principal.WindowsIdentity.GetCurrent()).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
                 if (!admin) { Process.Start(new ProcessStartInfo(Environment.ProcessPath!, args[0]) { UseShellExecute = true, Verb = "runas" }); return 0; }
@@ -45,13 +47,55 @@ static class Program
             }
             if (args.Length == 1 && args[0] == "--maintenance") { Maintenance(); return 0; }
             if (args.Length == 2 && args[0] == "--wizard") return Wizard(args[1]);
-            if (args.Length == 1 && args[0] == "--uninstall") return Run(Release, "uninstall");
+            if (args.Length == 1 && args[0] == "--uninstall") return 1;
+            if (args.Length == 2 && args[0] == "--uninstall") {
+                string program = ProgramTarget.Installed(State, Channel);
+                if (!ProgramTarget.Same(program, Path.GetDirectoryName(Environment.ProcessPath!)!)) throw new InstallerError(15);
+                ProgramTarget.Validate(program, Root, Channel, existing: true);
+                return Run(Release, "uninstall", cleanupList: args[1]);
+            }
             Application.Run(new Dashboard()); return 0;
         }
         catch (Exception error)
-        { if (Channel == "synthetic") { string log = Environment.GetEnvironmentVariable("RUNNER_TEMP") is string ci ? Path.Combine(ci, "gva-native") : Path.GetTempPath(); File.WriteAllText(Path.Combine(log, "host-error.txt"), error is UserError ? error.Message : error.GetType().Name); return 1; }
-          MessageBox.Show("Não foi possível concluir a operação. Preserve os dados e contacte a informática.\n" + (error is UserError ? error.Message : error.GetType().Name), "Gestão Vertente Aveludada", MessageBoxButtons.OK, MessageBoxIcon.Error); return 1; }
+        {
+            if (args.Length > 0 && args[0] is "--preflight" or "--program-target" or "--uninstall")
+            {
+                WriteCiFailure(error);
+                return error switch {
+                    InstallerError blocked => blocked.Code,
+                    UnauthorizedAccessException => 14,
+                    CryptographicException or JsonException or FormatException => 11,
+                    IOException io when (io.HResult & 0xFFFF) is 39 or 112 => 13,
+                    _ => 1,
+                };
+            }
+            if (args.Length > 0 && args[0] == "--ci-wizard") {
+                WriteCiFailure(error);
+                return 1;
+            }
+            MessageBox.Show("Não foi possível concluir a operação. Preserve os dados e contacte a informática.\n" + (error is UserError ? error.Message : error.GetType().Name), "Gestão Vertente Aveludada", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return 1;
+        }
     }
+
+    static void WriteCiFailure(Exception error)
+    {
+        if (Channel != "synthetic" || Environment.GetEnvironmentVariable("GITHUB_ACTIONS") != "true" ||
+            Environment.GetEnvironmentVariable("RUNNER_TEMP") is not string ci) return;
+        try { File.WriteAllText(Path.Combine(ci, "gva-native", "host-error.txt"), error is UserError ? error.Message : error.GetType().Name); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+    }
+
+    sealed class InstallerError(int code) : Exception { internal int Code => code; }
+
+    static bool Installed => File.Exists(Path.Combine(Root, "installation.json"));
+    static bool Interrupted => File.Exists(Path.Combine(Root, "maintenance.json"));
+    static bool Repair(JsonElement package, string path) => Installed &&
+        State.GetProperty("version").GetString() == package.GetProperty("version").GetString() &&
+        State.GetProperty("package_sha256").GetString() == Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))).ToLowerInvariant();
+
+    static string InstallerAction(string package) => !Installed ? "install" :
+        Repair(JsonDocument.Parse(File.ReadAllBytes(Path.Combine(package, "package.json"))).RootElement, Path.Combine(package, "package.json")) ? "repair" : "update";
 
     [StructLayout(LayoutKind.Sequential)] sealed class MemoryStatus { public uint length = (uint)Marshal.SizeOf<MemoryStatus>(); public uint load; public ulong totalPhysical, availablePhysical, totalPage, availablePage, totalVirtual, availableVirtual, availableExtended; }
     [DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] static extern bool GlobalMemoryStatusEx([In, Out] MemoryStatus status);
@@ -60,22 +104,26 @@ static class Program
     static void Preflight(string manifestPath, string installer)
     {
         var anchor = File.Exists(Path.Combine(Root, "package-policy.json")) ? JsonDocument.Parse(File.ReadAllText(Path.Combine(Root, "package-policy.json"))).RootElement : Trust;
-        if (Channel == "release") Authenticode.Verify(installer, anchor.GetProperty("authenticode_sha256").GetString()!);
+        if (Channel == "release") {
+            try { Authenticode.Verify(installer, anchor.GetProperty("authenticode_sha256").GetString()!); }
+            catch (UserError) { throw new InstallerError(11); }
+        }
+        if (File.Exists(Path.Combine(Root + "-RecoveryControl", "pending.json"))) throw new InstallerError(12);
         if (Channel == "release")
         {
             var memory = new MemoryStatus();
-            if (!(GetPhysicallyInstalledSystemMemory(out ulong installedKB) ? installedKB >= 16UL * 1024 * 1024 : GlobalMemoryStatusEx(memory) && memory.totalPhysical >= 14UL * 1024 * 1024 * 1024)) throw new UserError("É necessário um computador com pelo menos 16 GB de RAM.");
-            if (new DriveInfo(Path.GetPathRoot(Root)!).AvailableFreeSpace < 8L * 1024 * 1024 * 1024) throw new UserError("Espaço livre insuficiente. A informática deve reservar espaço para dados, cópias e restauro.");
+            if (!(GetPhysicallyInstalledSystemMemory(out ulong installedKB) ? installedKB >= 16UL * 1024 * 1024 : GlobalMemoryStatusEx(memory) && memory.totalPhysical >= 14UL * 1024 * 1024 * 1024)) throw new InstallerError(16);
+            if (new DriveInfo(Path.GetPathRoot(Root)!).AvailableFreeSpace < 8L * 1024 * 1024 * 1024) throw new InstallerError(13);
         }
         byte[] raw = File.ReadAllBytes(manifestPath);
         using var key = ECDsa.Create(); key.ImportFromPem(anchor.GetProperty("public_key").GetString()!);
         byte[] context = System.Text.Encoding.UTF8.GetBytes("gva-windows-package-v1\0");
         byte[] signed = context.Concat(raw).ToArray();
         byte[] sig = Convert.FromBase64String(File.ReadAllText(Path.ChangeExtension(manifestPath, ".sig")));
-        if (!key.VerifyData(signed, sig, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence)) throw new UserError("Assinatura do pacote inválida.");
+        if (!key.VerifyData(signed, sig, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence)) throw new InstallerError(11);
         var next = JsonDocument.Parse(raw).RootElement;
-        if (next.GetProperty("channel").GetString() != Channel || next.GetProperty("postgres_major").GetInt32() != 17) throw new UserError("Pacote incompatível.");
-        if (File.Exists(Path.Combine(Root, "installation.json")))
+        if (next.GetProperty("channel").GetString() != Channel || next.GetProperty("postgres_major").GetInt32() != 17) throw new InstallerError(11);
+        if (Installed)
         {
             var old = Version.Parse(State.GetProperty("version").GetString()!);
             var incoming = Version.Parse(next.GetProperty("version").GetString()!);
@@ -83,24 +131,55 @@ static class Program
             // A recognised uninstall may enter the recovery wizard with compatible,
             // authenticated code. Repair/update still enforce exact/forward-only
             // package validation in Python; this never permits a live downgrade.
-            if ((!uninstalled && old >= incoming) || (uninstalled && incoming < old) || old < Version.Parse(next.GetProperty("minimum_version").GetString()!) || State.GetProperty("channel").GetString() != Channel) throw new UserError("Versão antiga, repetida ou incompatível. Use uma versão autorizada compatível com os dados.");
-            if (File.Exists(Path.Combine(Root, "maintenance.json"))) throw new UserError("Manutenção interrompida. É necessária recuperação pela informática.");
+            if (Interrupted) {
+                if (State.GetProperty("channel").GetString() != Channel || incoming < old) throw new InstallerError(12);
+            } else if ((!Repair(next, manifestPath) && (uninstalled || old >= incoming)) || old < Version.Parse(next.GetProperty("minimum_version").GetString()!) || State.GetProperty("channel").GetString() != Channel) throw new InstallerError(11);
         }
-        if (File.Exists(Path.Combine(Root, "installation.json")) && !(State.TryGetProperty("uninstalled", out var restoredUninstalled) && restoredUninstalled.GetBoolean())) {
+        bool removedInstallation = Installed && State.TryGetProperty("uninstalled", out var removedState) && removedState.GetBoolean();
+        if (Installed && !Interrupted && !removedInstallation) {
             try {
-                byte[] clear = WindowsVault.Transform(File.ReadAllBytes(Path.Combine(Root, "secrets", "backup-vault.dpapi")), false);
+                string path = Path.Combine(Root, "secrets", "backup-vault.dpapi");
+                var file = new FileInfo(path);
+                if (file.Length is <= 0 or > 32768 || (file.Attributes & FileAttributes.ReparsePoint) != 0) throw new InvalidOperationException();
+                byte[] clear = WindowsVault.Transform(File.ReadAllBytes(path), false);
                 try {
                     using var vault = JsonDocument.Parse(clear);
-                    if (!vault.RootElement.TryGetProperty("password", out _) && !vault.RootElement.TryGetProperty("pem", out _)) throw new InvalidOperationException();
+                    var value = vault.RootElement;
+                    if (value.GetProperty("schema").GetInt32() != 1 ||
+                        (value.TryGetProperty("instance", out var instance) && instance.GetString() != State.GetProperty("instance").GetString()) ||
+                        !(value.TryGetProperty("password", out var password) && !string.IsNullOrEmpty(password.GetString())) &&
+                        !(value.TryGetProperty("pem", out var pem) && !string.IsNullOrEmpty(pem.GetString()) && value.TryGetProperty("phrase", out var phrase) && !string.IsNullOrEmpty(phrase.GetString())))
+                        throw new InvalidOperationException();
                 } finally { CryptographicOperations.ZeroMemory(clear); }
-            } catch { throw new UserError("Configure Cópias de segurança com a frase original antes de atualizar. Nenhum ficheiro instalado ou serviço foi alterado."); }
+            } catch { throw new InstallerError(10); }
         }
-        string program = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "GestaoVertenteAveludada-" + Channel);
-        string selected;
-        try { selected = RetryTarget.Select(Root, program, next.GetProperty("version").GetString()!); }
-        catch (Exception e) { throw new UserError(e is InvalidOperationException ? e.Message : "Não foi possível validar a instalação anterior. Preserve os ficheiros."); }
-        File.WriteAllText(Path.Combine(Path.GetDirectoryName(manifestPath)!, "release-name.txt"), selected);
+        else if (Interrupted) throw new InstallerError(12);
+        string? fixedPath = Installed ? ProgramTarget.Installed(State, Channel) : ProgramTarget.Pending(Channel);
+        var staging = Path.GetDirectoryName(manifestPath)!;
+        File.WriteAllText(Path.Combine(staging, "program-path.txt"), fixedPath ?? ProgramTarget.Default(Channel));
+        if (fixedPath != null) File.WriteAllText(Path.Combine(staging, "program-fixed.txt"), "1");
+    }
 
+    static void SelectProgramTarget(string manifestPath, string requested)
+    {
+        var next = JsonDocument.Parse(File.ReadAllBytes(manifestPath)).RootElement;
+        string version = next.GetProperty("version").GetString()!;
+        if (!System.Text.RegularExpressions.Regex.IsMatch(version, @"\A(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}\z")) throw new InstallerError(11);
+        string? fixedPath = Installed ? ProgramTarget.Installed(State, Channel) : ProgramTarget.Pending(Channel);
+        string program = fixedPath ?? requested;
+        if (!ProgramTarget.Same(program, requested)) throw new InstallerError(15);
+        bool existing = fixedPath != null && Directory.Exists(program);
+        ProgramTarget.Validate(program, Root, Channel, existing);
+        long packageBytes = next.GetProperty("files").EnumerateObject().Sum(entry => entry.Value.GetProperty("size").GetInt64());
+        if (new DriveInfo(Path.GetPathRoot(program)!).AvailableFreeSpace < packageBytes + 256L * 1024 * 1024) throw new InstallerError(13);
+        if (!existing) ProgramTarget.Create(program);
+        string releases = Path.Combine(program, "releases");
+        if (!Directory.Exists(releases)) ProgramTarget.Create(releases);
+        ProgramTarget.Record(Channel, program);
+        string selected;
+        try { selected = RetryTarget.Select(Root, program, version, Interrupted || Repair(next, manifestPath) || (!Installed && existing)); }
+        catch (InvalidOperationException) { throw new InstallerError(15); }
+        File.WriteAllText(Path.Combine(Path.GetDirectoryName(manifestPath)!, "release-name.txt"), selected);
     }
 
     static void Maintenance()
@@ -120,37 +199,37 @@ static class Program
         }
         Button("Preparar publicador HTTPS (configuração aprovada)", () => {
             // File dialog must run on the STA UI thread.
-            form.Invoke(() => { using var d = new OpenFileDialog { Filter = "Configuração aprovada|*.json" }; if (d.ShowDialog() == DialogResult.OK) Run(Release, "publisher", PrivateRequest(new { configuration = d.FileName })); });
+            form.Invoke(() => { using var d = new OpenFileDialog { Filter = "Configuração aprovada|*.json" }; if (d.ShowDialog() == DialogResult.OK) Run(Release, "publisher", input: new { configuration = d.FileName }); });
         });
         Button("Ativar publicador após aprovação de rede", () => {
-            form.Invoke(() => { if (MessageBox.Show("A informática confirmou DNS, HTTPS confiável, certificados por dispositivo, CRL e firewall restrita? Não criar encaminhamento de portas na Internet.", "Aprovação de rede", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes) Run(Release, "enable-publisher", PrivateRequest(new { it_network_ready = true })); });
+            form.Invoke(() => { if (MessageBox.Show("A informática confirmou DNS, HTTPS confiável, certificados por dispositivo, CRL e firewall restrita? Não criar encaminhamento de portas na Internet.", "Aprovação de rede", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes) Run(Release, "enable-publisher", input: new { it_network_ready = true }); });
         });
         Button("Aprovar recuperação após conferência (informática)", () => {
-            form.Invoke(() => { if (MessageBox.Show("Confirmou a integridade, a sequência Android e TODAS as entradas exportadas após o backup? A origem anterior está isolada e parada? Esta ação autoriza o arranque local da cópia recuperada.", "Conferência obrigatória", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes) Run(Release, "approve-recovery", PrivateRequest(new { confirmed_identity_history = true })); });
+            form.Invoke(() => { if (MessageBox.Show("Confirmou a integridade, a sequência Android e TODAS as entradas exportadas após o backup? A origem anterior está isolada e parada? Esta ação autoriza o arranque local da cópia recuperada.", "Conferência obrigatória", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes) Run(Release, "approve-recovery", input: new { confirmed_identity_history = true }); });
         });
         Button("Preparar receção de folhas Wi-Fi (informática)", () => form.Invoke(() => {
             using var d = new OpenFileDialog { Filter = "Configuração aprovada|*.json" };
-            if (d.ShowDialog() == DialogResult.OK) Run(Release, "configure-sheet-receiver", PrivateRequest(new { configuration = d.FileName }));
+            if (d.ShowDialog() == DialogResult.OK) Run(Release, "configure-sheet-receiver", input: new { configuration = d.FileName });
         }));
         Button("Ativar receção de folhas Wi-Fi", () => form.Invoke(() => {
             if (MessageBox.Show("DNS, certificados individuais, revogação e firewall foram aprovados pela informática?", "Autorizar receção", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes)
-                Run(Release, "control-sheet-receiver", PrivateRequest(new { enable = true, it_network_ready = true }));
+                Run(Release, "control-sheet-receiver", input: new { enable = true, it_network_ready = true });
         }));
-        Button("Desativar receção de folhas Wi-Fi", () => Run(Release, "control-sheet-receiver", PrivateRequest(new { enable = false })));
+        Button("Desativar receção de folhas Wi-Fi", () => Run(Release, "control-sheet-receiver", input: new { enable = false }));
         Button("Preparar Wi-Fi da Gestão (configuração aprovada)", () => form.Invoke(() => {
             using var d = new OpenFileDialog { Filter = "Configuração aprovada|*.json" };
-            if (d.ShowDialog() == DialogResult.OK) Run(Release, "configure-management-wifi", PrivateRequest(new { configuration = d.FileName }));
+            if (d.ShowDialog() == DialogResult.OK) Run(Release, "configure-management-wifi", input: new { configuration = d.FileName });
         }));
         Button("Ativar Wi-Fi da Gestão", () => form.Invoke(() => {
             if (MessageBox.Show("A informática aprovou DNS, HTTPS, certificados individuais, revogação e firewall restrita?", "Autorizar acesso à Gestão", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes)
-                Run(Release, "control-management-wifi", PrivateRequest(new { enable = true, it_network_ready = true }));
+                Run(Release, "control-management-wifi", input: new { enable = true, it_network_ready = true });
         }));
-        Button("Desativar Wi-Fi da Gestão", () => Run(Release, "control-management-wifi", PrivateRequest(new { enable = false })));
+        Button("Desativar Wi-Fi da Gestão", () => Run(Release, "control-management-wifi", input: new { enable = false }));
         Button("Abrir instruções de recuperação e configuração", () => Process.Start(new ProcessStartInfo(Path.Combine(Release, "app", "docs", "windows-native.html")) { UseShellExecute = true }));
         form.ShowDialog();
     }
 
-    internal static int Run(string release, string action, string? request = null, string? package = null)
+    internal static int Run(string release, string action, string? package = null, object? input = null, string? cleanupList = null)
     {
         string trust = Path.Combine(Path.GetTempPath(), "gva-trust-" + Guid.NewGuid() + ".json");
         File.WriteAllText(trust, ReadTrust()); // Public verification key only.
@@ -158,24 +237,34 @@ static class Program
         {
             var info = new ProcessStartInfo(Path.Combine(release, "python", "python.exe")) { WorkingDirectory = Path.Combine(release, "app"), UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true };
             foreach (string arg in new[] { "-s", "-B", "-m", "native_windows.cli", action, "--trust", trust }) info.ArgumentList.Add(arg);
-            if (request != null) { info.ArgumentList.Add("--request"); info.ArgumentList.Add(request); }
+            if (input != null) {
+                info.ArgumentList.Add("--request-stdin");
+                info.RedirectStandardInput = true;
+                info.StandardInputEncoding = new System.Text.UTF8Encoding(false);
+            }
             if (package != null) { info.ArgumentList.Add("--package"); info.ArgumentList.Add(package); }
+            if (cleanupList != null) { info.ArgumentList.Add("--cleanup-list"); info.ArgumentList.Add(cleanupList); }
             info.Environment["GVA_NATIVE_CHANNEL"] = Channel;
             info.Environment["PYTHONUTF8"] = "1"; info.Environment["PYTHONIOENCODING"] = "utf-8";
             info.StandardErrorEncoding = System.Text.Encoding.UTF8; info.StandardOutputEncoding = System.Text.Encoding.UTF8;
             using var process = Process.Start(info)!;
             var output = process.StandardOutput.ReadToEndAsync();
             var errors = process.StandardError.ReadToEndAsync();
+            if (input != null) { process.StandardInput.Write(JsonSerializer.Serialize(input)); process.StandardInput.Close(); }
             process.WaitForExit();
             if (process.ExitCode != 0) throw new UserError(errors.GetAwaiter().GetResult().Trim());
             return 0;
         }
-        finally { File.Delete(trust); if (request != null) File.Delete(request); }
+        finally { File.Delete(trust); }
     }
 
     static int Wizard(string package)
     {
         string release = Path.Combine(package, "payload");
+        if (Interrupted) {
+            MessageBox.Show("Há manutenção interrompida. A recuperação preserva a instalação e exige uma cópia autenticada anterior à atualização.", "Recuperação assistida", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return RecoveryWizard.Show(release, true, package) ? 20 : 1;
+        }
         // Recovery has its own authenticated package gate and never bypasses it.
         if (!File.Exists(Path.Combine(Root, "installation.json")) || (State.TryGetProperty("uninstalled", out var removed) && removed.GetBoolean())) {
             using var choice = new Form { Text = "Gestão Vertente Aveludada", Width = 520, Height = 220, StartPosition = FormStartPosition.CenterScreen };
@@ -188,12 +277,13 @@ static class Program
             if (selected == DialogResult.Yes) return RecoveryWizard.Show(release, true, package) ? 0 : 1;
             if (selected != DialogResult.No) return 1;
         }
+        if (InstallerAction(package) == "repair") return AutomaticUpdate(release, package, "repair");
         Run(release, "verify", package: package); // No service/data changes before verification.
         bool updating = File.Exists(Path.Combine(Root, "installation.json"));
         if (updating && !(State.TryGetProperty("uninstalled", out var wasRemoved) && wasRemoved.GetBoolean()))
             return AutomaticUpdate(release, package);
         if (Channel == "synthetic" && !updating) {
-            int? demoResult = SyntheticDemoWizard.Show(Channel, Root, package, Run, PrivateRequest);
+            int? demoResult = SyntheticDemoWizard.Show(Channel, Root, package, (r, a, p, input) => Run(r, a, p, input));
             if (demoResult.HasValue) return demoResult.Value;
         }
         using var form = new Form { Text = updating ? "Atualizar Gestão Vertente Aveludada" : "Preparar Gestão Vertente Aveludada", Width = 600, Height = 540, StartPosition = FormStartPosition.CenterScreen, FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false };
@@ -244,7 +334,7 @@ static class Program
             string action = isRecovery ? "recover" : updating ? "update" : "install";
             phaseTimer.Start();
             bool success = await WizardOperation.Execute(form, button, progress, status,
-                () => { string file = PrivateRequest(request); return Task.Run(() => Run(release, action, file, package)); },
+                () => Task.Run(() => Run(release, action, package, request)),
                 error => error is UserError && !string.IsNullOrWhiteSpace(error.Message) ? error.Message : "A operação falhou. Preserve os dados e contacte a informática. Categoria: " + error.GetType().Name);
             phaseTimer.Stop();
             if (success) {
@@ -255,10 +345,11 @@ static class Program
         return form.ShowDialog() == DialogResult.OK ? 0 : 1;
     }
 
-    static int AutomaticUpdate(string release, string package)
+    static int AutomaticUpdate(string release, string package, string action = "update")
     {
-        using var form = new Form { Text = "A atualizar Gestão Vertente Aveludada", Width = 600, Height = 230, StartPosition = FormStartPosition.CenterScreen };
-        var status = new Label { Dock = DockStyle.Top, Height = 100, Text = "A preparar uma cópia verificada e a atualizar. Aguarde…" };
+        bool repairing = action == "repair";
+        using var form = new Form { Text = repairing ? "Reposição do programa — Gestão Vertente Aveludada" : "A atualizar Gestão Vertente Aveludada", Width = 600, Height = 230, StartPosition = FormStartPosition.CenterScreen };
+        var status = new Label { Dock = DockStyle.Top, Height = 100, Text = repairing ? "A verificar a cópia e a repor o programa. Aguarde…" : "A preparar uma cópia verificada e a atualizar. Aguarde…" };
         var progress = new ProgressBar { Dock = DockStyle.Top, Style = ProgressBarStyle.Marquee, Visible = false };
         var operation = new Button { Visible = false };
         form.Controls.Add(progress); form.Controls.Add(status); form.Controls.Add(operation);
@@ -268,29 +359,16 @@ static class Program
         form.Shown += async (_, _) => {
             timer.Start();
             complete = await WizardOperation.Execute(form, operation, progress, status,
-                () => Task.Run(() => Run(release, "update", package: package)),
+                () => Task.Run(() => Run(release, action, package: package)),
                 e => e is UserError ? e.Message : "Atualização interrompida. Preserve os dados e contacte a informática.");
             timer.Stop();
-            if (!complete) MessageBox.Show(form, status.Text, "Atualização não concluída", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            if (!complete) MessageBox.Show(form, status.Text, repairing ? "Reposição não concluída" : "Atualização não concluída", MessageBoxButtons.OK, MessageBoxIcon.Error);
             form.Close();
         };
         form.ShowDialog();
         return complete ? 0 : 1; // Only NSIS shows Terminar after verified activation.
     }
 
-    internal static string PrivateRequest(object value)
-    {
-        // Elevated process writes into its own private LocalAppData directory. Never argv.
-        string directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GVA-maintenance");
-        Directory.CreateDirectory(directory);
-        var acl = new System.Security.AccessControl.DirectorySecurity();
-        acl.SetAccessRuleProtection(true, false);
-        foreach (var sid in new[] { System.Security.Principal.WindowsIdentity.GetCurrent().User!, new System.Security.Principal.SecurityIdentifier("S-1-5-18"), new System.Security.Principal.SecurityIdentifier("S-1-5-32-544") })
-            acl.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(sid, System.Security.AccessControl.FileSystemRights.FullControl, System.Security.AccessControl.InheritanceFlags.ContainerInherit | System.Security.AccessControl.InheritanceFlags.ObjectInherit, System.Security.AccessControl.PropagationFlags.None, System.Security.AccessControl.AccessControlType.Allow));
-        System.IO.FileSystemAclExtensions.SetAccessControl(new DirectoryInfo(directory), acl);
-        string path = Path.Combine(directory, Guid.NewGuid() + ".json");
-        File.WriteAllText(path, JsonSerializer.Serialize(value)); return path;
-    }
 }
 
 sealed class UserError(string message) : Exception(message);

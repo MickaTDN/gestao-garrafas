@@ -46,7 +46,7 @@ def regular_tree(root):
     return found
 
 
-def verify(root, trust_path, installed=None):
+def verify(root, trust_path, installed=None, *, allow_repair=False):
     root = Path(root)
     raw = (root / "package.json").read_bytes()
     if len(raw) > 8 * 1024 * 1024:
@@ -85,7 +85,7 @@ def verify(root, trust_path, installed=None):
             raise ValueError
         if installed:
             old = version(installed["version"])
-            repair = installed.get("uninstalled") is True and old == current
+            repair = (allow_repair or installed.get("uninstalled") is True) and old == current
             if repair and installed.get("package_sha256") != hashlib.sha256(raw).hexdigest():
                 raise UnsafeOperation(
                     "Repor o programa exige o instalador exato anteriormente instalado."
@@ -93,6 +93,7 @@ def verify(root, trust_path, installed=None):
             if (
                 installed["channel"] != manifest["channel"]
                 or (old >= current and not repair)
+                or (allow_repair and not repair)
                 or (installed.get("uninstalled") is True and not repair)
                 or old < minimum
             ):

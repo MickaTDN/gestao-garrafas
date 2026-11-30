@@ -52,6 +52,7 @@ def main():
             "verify",
             "install",
             "update",
+            "repair",
             "service",
             "backup",
             "uninstall",
@@ -76,6 +77,7 @@ def main():
     parser.add_argument("--request-stdin", action="store_true")
     parser.add_argument("--kind")
     parser.add_argument("--stop-file")
+    parser.add_argument("--cleanup-list")
     args = parser.parse_args()
     root = data_root()
     from .package import refuse_reparse
@@ -108,6 +110,7 @@ def main():
         "verify",
         "install",
         "update",
+        "repair",
         "recover",
         "recovery-preview",
         "recovery-restore",
@@ -126,6 +129,7 @@ def main():
             installed=installed
             if args.action not in ("recover", "recovery-preview", "recovery-restore")
             else None,
+            allow_repair=args.action == "repair",
         )
         if args.action == "verify":
             return
@@ -170,22 +174,19 @@ def main():
         from .install import initial
 
         initial(root, release, manifest, request, trust_path)
+    elif args.action == "repair" or (args.action == "update" and installed.get("uninstalled") is True):
+        from .recover import repair_program
+
+        repair_program(root, release, manifest)
     elif args.action == "update":
-        if installed.get("uninstalled") is True:
-            from .recover import repair_program
+        from .maintenance import UpdateActions
+        from .state import update
 
-            repair_program(root, release, manifest, request)
-        else:
-            from .maintenance import UpdateActions
-            from .state import update
-
-            update(
-                root,
-                manifest,
-                UpdateActions(
-                    root, release, request.get("recovery_key"), request.get("recovery_password")
-                ),
-            )
+        update(
+            root,
+            manifest,
+            UpdateActions(root, release, request.get("recovery_key"), request.get("recovery_password")),
+        )
     elif args.action == "recover":
         from .recover import recover
 
@@ -199,14 +200,9 @@ def main():
                 raise UnsafeOperation("Há manutenção por concluir; não inicie outro backup manual.")
             backup(root)
     elif args.action == "uninstall":
-        from .windows import uninstall
+        from .uninstall import remove_program
 
-        uninstall()
-        if (root / "installation.json").is_file():
-            from .state import write_json
-
-            state = json.loads((root / "installation.json").read_text())
-            write_json(root / "installation.json", {**state, "uninstalled": True})
+        remove_program(root, args.cleanup_list)
     elif args.action == "approve-recovery":
         from .recover import approve_recovery
 

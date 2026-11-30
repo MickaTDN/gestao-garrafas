@@ -29,7 +29,7 @@ class AutomaticUpdateTests(TestCase):
                 "native_windows.backup_vault.load",
                 return_value={"pem": "private synthetic", "phrase": "synthetic phrase"},
             ),
-            patch("native_windows.portable.envelope") as verify,
+            patch("native_windows.portable.matching_key") as verify,
         ):
             actions = UpdateActions(self.root, release)
         verify.assert_called_once()

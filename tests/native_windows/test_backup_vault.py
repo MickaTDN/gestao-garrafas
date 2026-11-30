@@ -23,13 +23,16 @@ class BackupCredentialTests(TestCase):
         original = path.read_bytes()
         with (
             patch("native_windows.backup_wizard.administrator"),
-            patch("native_windows.backup_wizard.unlock") as unlock,
+            patch("native_windows.backup_wizard.unlock", return_value=(b"private", "phrase")) as unlock,
+            patch("native_windows.backup_wizard.matching_key") as match,
             patch("native_windows.backup_vault.save") as save,
         ):
+            (self.root / "recovery-public.pem").write_bytes(b"public")
             configure_credential(
                 self.root, {"portable_password": "synthetic phrase longer than 16"}
             )
             unlock.assert_called_once()
+            match.assert_called_once_with(b"private", "phrase", b"public")
             save.assert_called_once_with(self.root, {"password": "synthetic phrase longer than 16"})
         self.assertEqual(path.read_bytes(), original)
 
@@ -77,3 +80,20 @@ class BackupCredentialTests(TestCase):
             (target / "recovery-envelope.json").read_bytes(),
             (source / "recovery-envelope.json").read_bytes(),
         )
+
+    def test_vault_replacement_stages_outside_the_backup_snapshot(self):
+        path = self.root / "secrets" / backup_vault.NAME
+        path.write_bytes(b"old encrypted vault")
+
+        def check_staging(temporary):
+            self.assertEqual(temporary.parent, self.root)
+            self.assertEqual(path.read_bytes(), b"old encrypted vault")
+
+        with (
+            patch("native_windows.backup_vault.administrator"),
+            patch("native_windows.backup_vault.crypt", return_value=b"new encrypted vault"),
+            patch("native_windows.backup_vault.protect", side_effect=check_staging),
+        ):
+            backup_vault.save(self.root, {"password": "synthetic"})
+        self.assertEqual(path.read_bytes(), b"new encrypted vault")
+        self.assertFalse(any(self.root.glob(".vault-*")))

@@ -76,6 +76,46 @@ jobs:
       - name: Actual synthetic EXE installation, services, update, recovery and uninstall
         shell: pwsh
         run: uv run python tests/native_windows/windows_smoke.py "$env:RUNNER_TEMP\gva-native"
+      - name: Record synthetic provenance after the Windows suite succeeds
+        if: >-
+          success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/windows-homologacao-final' && github.repository == 'MickaTDN/gestao-garrafas'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'gva-native'
+          $artifacts = Join-Path $root 'artifacts'
+          $installers = [ordered]@{}
+          $lines = foreach ($version in @('1.0.0', '1.1.0')) {
+            $name = "GVA-synthetic-$version-win-x64.exe"
+            $hash = (Get-FileHash (Join-Path $artifacts $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            $installers[$name] = $hash
+            "$hash  $name"
+          }
+          if (Compare-Object @($lines) @(Get-Content (Join-Path $artifacts 'SHA256SUMS.txt'))) { throw 'Installer pair changed after validation' }
+          $revision = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $revision -ne $env:GITHUB_SHA) { throw 'Unexpected source revision' }
+          [ordered]@{
+            schema = 1; channel = 'synthetic'; production_approved = $false
+            source_commit = $revision; workflow_commit = $env:GITHUB_SHA
+            run_id = $env:GITHUB_RUN_ID; run_attempt = $env:GITHUB_RUN_ATTEMPT
+            repository = $env:GITHUB_REPOSITORY
+            authority_policy_sha256 = (Get-FileHash (Join-Path $root 'policy.json') -Algorithm SHA256).Hash.ToLowerInvariant()
+            hosted_windows_validation = 'passed'; manual_windows11_homologation = 'pending'
+            installers = $installers
+          } | ConvertTo-Json -Depth 4 | Set-Content -Encoding ascii (Join-Path $artifacts 'PROVENANCE.json')
+      - name: Retain the verified synthetic pair for Windows 11 homologation
+        if: >-
+          success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/windows-homologacao-final' && github.repository == 'MickaTDN/gestao-garrafas'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: UNAPPROVED-SYNTHETIC-UNSIGNED-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/gva-native/artifacts/GVA-synthetic-1.0.0-win-x64.exe
+            ${{ runner.temp }}/gva-native/artifacts/GVA-synthetic-1.1.0-win-x64.exe
+            ${{ runner.temp }}/gva-native/artifacts/SHA256SUMS.txt
+            ${{ runner.temp }}/gva-native/artifacts/PROVENANCE.json
+          if-no-files-found: error
+          retention-days: 14
       # No PR/push upload. This never publishes an official release. A fork can
       # edit its own CI; no resulting artefact is approved or signed by the company.
       - name: Retain unapproved synthetic installers after manual main execution only

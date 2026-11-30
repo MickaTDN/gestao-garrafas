@@ -37,15 +37,23 @@ def derive(password, salt):
     return Scrypt(salt=salt, length=32, n=2**17, r=8, p=1).derive(password.encode("utf-8"))
 
 
-def envelope(private_pem, old_password, password, public_pem):
-    """Bind portable credentials to the existing identity; never rotate legacy keys."""
+def matching_key(private_pem, phrase, public_pem):
     try:
-        key = serialization.load_pem_private_key(private_pem, password=old_password.encode())
+        key = serialization.load_pem_private_key(private_pem, password=phrase.encode())
         public = serialization.load_pem_public_key(public_pem)
         if not isinstance(key, rsa.RSAPrivateKey) or key.key_size < 3072:
             raise ValueError
         if key.public_key().public_numbers() != public.public_numbers():
             raise ValueError
+        return key
+    except Exception as error:
+        raise UnsafeOperation("A chave de recuperação não corresponde à instalação.") from error
+
+
+def envelope(private_pem, old_password, password, public_pem):
+    """Bind portable credentials to the existing identity; never rotate legacy keys."""
+    key = matching_key(private_pem, old_password, public_pem)
+    try:
         salt, nonce = os.urandom(16), os.urandom(12)
         plain = key.private_bytes(
             serialization.Encoding.DER,

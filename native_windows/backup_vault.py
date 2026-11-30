@@ -3,9 +3,10 @@
 import ctypes
 import json
 import os
+import tempfile
 from pathlib import Path
 
-from .package import UnsafeOperation
+from .package import UnsafeOperation, refuse_reparse
 from .windows import administrator, protect
 
 NAME = "backup-vault.dpapi"
@@ -54,22 +55,31 @@ def crypt(data, *, decrypt=False):
 def save(root, value):
     administrator()
     path = Path(root) / "secrets" / NAME
+    refuse_reparse(path)
     encrypted = crypt(json.dumps({"schema": 1, **value}).encode())
-    # Only encrypted bytes reach disk; secure the file before opening it.
-    if not path.exists():
-        path.touch(exist_ok=False)
-    protect(path)
-    with path.open("wb") as stream:
-        stream.write(encrypted)
-        stream.flush()
-        os.fsync(stream.fileno())
+    # Stage outside secrets/: the unattended backup service may snapshot it
+    # concurrently. Only the canonical machine-bound file is in that tree.
+    with tempfile.NamedTemporaryFile(dir=Path(root), prefix=".vault-", delete=False) as stream:
+        temporary = Path(stream.name)
+    try:
+        protect(temporary)
+        with temporary.open("wb") as stream:
+            stream.write(encrypted)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def load(root):
     administrator()
     try:
-        data = (Path(root) / "secrets" / NAME).read_bytes()
-        if len(data) > 32768:
+        path = Path(root) / "secrets" / NAME
+        refuse_reparse(path)
+        with path.open("rb") as stream:
+            data = stream.read(32769)
+        if not 0 < len(data) <= 32768:
             raise ValueError
         value = json.loads(crypt(data, decrypt=True))
         if value["schema"] != 1:
@@ -79,3 +89,38 @@ def load(root):
         raise UnsafeOperation(
             "Cofre indisponível. Reconfigure com a frase-passe original ou recupere uma cópia portátil."
         ) from error
+
+
+def recovery_material(root, value=None):
+    from .portable import matching_key, unlock
+    from .runtime import read_state
+
+    root = Path(root)
+    value = load(root) if value is None else value
+    if "instance" in value and value["instance"] != read_state(root)["instance"]:
+        raise UnsafeOperation("O cofre pertence a outra instalação.")
+    if value.get("password"):
+        pem, phrase = unlock(
+            json.loads((root / "secrets/recovery-envelope.json").read_text()), value["password"]
+        )
+    else:
+        pem, phrase = value["pem"].encode(), value["phrase"]
+    matching_key(pem, phrase, (root / "recovery-public.pem").read_bytes())
+    return pem, phrase
+
+
+def bind_recovered(root, instance, pem, phrase, *, portable_password=None):
+    """Create and verify a local DPAPI vault, using authenticated recovery material."""
+    value = {"instance": instance}
+    if portable_password:
+        value["password"] = portable_password
+    else:
+        value.update(pem=pem.decode("ascii"), phrase=phrase)
+    checked_pem, checked_phrase = recovery_material(root, value)
+    from .portable import matching_key
+
+    public = (Path(root) / "recovery-public.pem").read_bytes()
+    matching_key(pem, phrase, public)
+    matching_key(checked_pem, checked_phrase, public)
+    save(root, value)
+    recovery_material(root)

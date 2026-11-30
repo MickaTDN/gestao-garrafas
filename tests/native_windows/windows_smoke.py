@@ -9,10 +9,10 @@ import os
 import shutil
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.dont_write_bytecode = True  # Never contaminate the authenticated installed package inventory.
 
 SMOKE_SUCCESS = (
     "Native installer: fresh EXE, services stop/start, 1.0->1.1, verified encrypted restore, "
@@ -58,14 +58,17 @@ def main(directory):
     if sys.platform != "win32" or os.environ.get("GITHUB_ACTIONS") != "true":
         raise RuntimeError("Disposable Windows CI only")
     directory = Path(directory)
+    from tests.native_windows.memory_probe import sample_memory
+
     root = Path(os.environ["PROGRAMDATA"]) / "GestaoVertenteAveludada-Teste"
     if root.exists():
         raise RuntimeError("Synthetic root already exists; never adopted")
     key = directory / "recovery.pem"
     phrase = "synthetic-recovery-only-never-use-in-production"
     host_error = directory / "host-error.txt"
+    program = Path(os.environ["ProgramFiles"]) / "GVA Homologacao CI"
 
-    def install(version, *, automatic_update=False):
+    def install(version, *, automatic_update=False, target=None, expected=0):
         log("::notice::Native smoke: installing " + version)
         request = directory / f"request-{version}.json"
         request.write_text(
@@ -85,19 +88,24 @@ def main(directory):
                 "/S",
                 "/CITestRequest=" + str(request),
             ],
+            expected=expected,
             error_log=host_error,
-            env={**os.environ, "GVA_CI_REQUEST": str(request)},
+            env={**os.environ, "GVA_CI_REQUEST": str(request), "GVA_CI_PROGRAM": str(target or "")},
         )
 
-    install("1.0.0")
+    install("1.0.0", target=directory, expected=14)
+    with sample_memory("fresh installation"):
+        install("1.0.0", target=program)
     log("::notice::Native smoke: initial installation complete")
     state = json.loads((root / "installation.json").read_text())
+    assert Path(state["program_dir"]) == program
     release = Path(state["release"])
     sys.path.insert(0, str(release / "app"))
     from native_windows.crypto_backup import decrypt
     from native_windows.install import health_http
     from native_windows.maintenance import backup, connection, restore_check
-    from native_windows.runtime import manage
+    from native_windows.package import digest
+    from native_windows.runtime import manage, read_state
     from native_windows.windows import SERVICES, activate, stop_all
 
     health_http(root)
@@ -188,17 +196,33 @@ def main(directory):
     from native_windows.install import wait_database
 
     wait_database(root)
-    encrypted = backup(root)
+    with sample_memory("backup and trial restore"):
+        encrypted = backup(root)
     plain = directory / "verified.tar"
     decrypt(encrypted, plain, key.read_bytes(), phrase)
     restore_check(root, plain)
     plain.unlink()
     activate(root)
     # Reproduce a failed copy left by the previous installer; never reuse its bytes.
-    orphan = Path(os.environ["PROGRAMFILES"]) / "GestaoVertenteAveludada-synthetic/releases/1.1.0"
+    orphan = program / "releases/1.1.0"
     orphan.mkdir()
     (orphan / "package.json").write_text("untrusted interrupted copy")
-    install("1.1.0", automatic_update=True)
+    vault = root / "secrets/backup-vault.dpapi"
+    vault_before = vault.read_bytes()
+    vault.unlink()
+    try:
+        install("1.1.0", automatic_update=True, expected=10)
+        vault.write_bytes(b"corrupt synthetic vault")
+        install("1.1.0", automatic_update=True, expected=10)
+    finally:
+        vault.write_bytes(vault_before)
+        from native_windows.windows import protect
+
+        protect(vault)
+    assert read_state(root)["version"] == "1.0.0"
+    install("1.1.0", automatic_update=True, target=directory, expected=15)
+    with sample_memory("upgrade"):
+        install("1.1.0", automatic_update=True)
     assert (orphan / "package.json").read_text() == "untrusted interrupted copy"
     assert "-attempt-" in json.loads((root / "installation.json").read_text())["release"]
     from native_windows.package import UnsafeOperation
@@ -269,10 +293,7 @@ def main(directory):
     from native_windows.runtime import environment
     from native_windows.state import write_json
 
-    old_release = (
-        Path(os.environ["ProgramFiles"])
-        / "GestaoVertenteAveludada-synthetic/releases/1.0.0/payload"
-    )
+    old_release = program / "releases/1.0.0/payload"
     current_state = json.loads((root / "installation.json").read_text())
     stop_all()
     run(["sc.exe", "start", SERVICES["postgres"]])
@@ -314,6 +335,13 @@ def main(directory):
     )
     assert json.loads((root / "installation.json").read_text())["version"] == "1.1.0"
     log("::notice::Native smoke: expected downgrade refusal verified (not a recovery failure)")
+    # Exact repair must replace damaged PROGRAM files without updating schema/data.
+    damaged = Path(read_state(root)["release"])
+    (damaged / "host/GVA.Native.exe").write_bytes(b"corrupt synthetic program file")
+    install("1.1.0", automatic_update=True)
+    assert Path(read_state(root)["release"]) != damaged
+    assert (damaged / "host/GVA.Native.exe").read_bytes() == b"corrupt synthetic program file"
+    health_http(root)
     # SQL roles are isolated; web cannot alter users' installation roles or enroll devices.
     app = json.loads((root / "secrets/app.json").read_text())
     import psycopg
@@ -330,17 +358,23 @@ def main(directory):
         ).fetchone() == (False, False, False)
     # Reinstall matching code after uninstall, preserving the SAME cluster/data.
     # This is not a downgrade, migration or synthetic reseed.
-    uninstaller = (
-        Path(os.environ["ProgramFiles"]) / "GestaoVertenteAveludada-synthetic/Uninstall.exe"
-    )
-    run([uninstaller, "/S"], error_log=host_error)
-    for _ in range(60):
-        if not uninstaller.exists():
-            break
-        time.sleep(1)
-    time.sleep(1)
+    uninstaller = program / "Uninstall.exe"
+
+    def uninstall_program(*, expected=0):
+        # NSIS normally launches a temporary copy and returns the launch status.
+        # The documented _?= switch keeps CI attached to the actual section.
+        # It is last and unquoted even though the path contains spaces.
+        host_error.unlink(missing_ok=True)
+        result = subprocess.run(
+            f'"{uninstaller}" /S _?={program}', executable=uninstaller, cwd=directory, timeout=480
+        )
+        if result.returncode != expected:
+            detail = host_error.read_text(encoding="utf-8-sig") if host_error.is_file() else "unavailable"
+            raise RuntimeError(f"Uninstaller exit={result.returncode}, expected={expected}; Host status: {detail}")
+
+    uninstall_program()
     assert json.loads((root / "installation.json").read_text())["uninstalled"] is True
-    install("1.1.0")
+    install("1.1.0", automatic_update=True)
     health_http(root)
     assert json.loads((root / "installation.json").read_text())["uninstalled"] is False
     assert (root / "signing/signing.pem").read_bytes() == key_before
@@ -392,17 +426,28 @@ def main(directory):
         assert result.returncode != 0  # disabled persists across OS restarts
     log("::notice::Native smoke: expected post-migration interruption blocked service restart")
     encrypted = max((root / "backups").glob("gva-*.gvabackup"), key=lambda p: p.stat().st_mtime)
+    from native_windows.recovery_wizard import restore
+
+    recovery_manifest = json.loads((current_release.parent / "package.json").read_text())
+    request = {"credential": phrase}
+    view = preview(root, current_release, recovery_manifest, request)
+    assert view["maintenance"] == "possibly-migrated"
+    assert view["sha256"] == digest(encrypted)
+    uninstall_program(expected=1)
+    with sample_memory("interrupted maintenance recovery"):
+        outcome = restore(root, current_release, recovery_manifest, {
+            **request, "token": view["token"], "confirmed": True,
+            "source_offline": True, "confirmed_identity_history": True,
+        }, root / "package-policy.json")
+    interrupted = root.parent / outcome["previous_preserved"]
+    assert (interrupted / "maintenance.json").is_file()
+    assert (interrupted / "cluster/PG_VERSION").is_file()
+    encrypted = interrupted / "backups" / encrypted.name
+    health_http(root)
+    with connection(root) as conn:
+        assert conn.execute("SELECT sum(current_stock) FROM inventory_reference").fetchone()[0] == 33
     # Uninstaller removes only code/services; private state, keys and encrypted backups survive.
-    uninstall = next(
-        Path(os.environ["ProgramFiles"])
-        .joinpath("GestaoVertenteAveludada-synthetic")
-        .glob("Uninstall.exe")
-    )
-    run([uninstall, "/S"], error_log=host_error)
-    for _ in range(30):
-        if not uninstall.exists():
-            break
-        time.sleep(1)
+    uninstall_program()
     assert (root / "cluster/PG_VERSION").read_text().strip() == "17"
     assert (root / "signing/signing.pem").read_bytes() == key_before
     assert encrypted.is_file()
@@ -418,7 +463,7 @@ def main(directory):
     recovery_request.write_text(
         json.dumps(
             {
-                "archive": str(preserved / "backups" / encrypted.name),
+                "archive": str(encrypted),
                 "recovery_key": str(key),
                 "recovery_password": phrase,
             }

@@ -5,12 +5,15 @@ namespace GVA;
 
 internal static class RetryTarget
 {
-    internal static string Select(string root, string program, string version)
+    internal static string Select(string root, string program, string version, bool isolatedAttempt = false)
     {
         string target = Path.Combine(program, "releases", version);
-        foreach (var path in new[] { program, Path.Combine(program, "releases"), target })
+        foreach (var path in new[] { program, Path.Combine(program, "releases") })
             if ((Directory.Exists(path) || File.Exists(path)) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
                 throw new InvalidOperationException("Pasta de programa não segura; preserve os ficheiros.");
+        if (isolatedAttempt) return version + "-attempt-" + Guid.NewGuid().ToString("N");
+        if ((Directory.Exists(target) || File.Exists(target)) && (File.GetAttributes(target) & FileAttributes.ReparsePoint) != 0)
+            throw new InvalidOperationException("Pasta de programa não segura; preserve os ficheiros.");
         if (!Directory.Exists(target) && !File.Exists(target)) return version;
         if (File.Exists(Path.Combine(root, "maintenance.json")))
             throw new InvalidOperationException("Manutenção pendente; não repetir a instalação.");

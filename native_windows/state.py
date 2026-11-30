@@ -63,11 +63,15 @@ def update(root, manifest, actions):
                 "Manutenção interrompida: é necessário recuperar com a informática."
             )
         previous = json.loads((root / "installation.json").read_text())
+        check_services = getattr(actions, "check_services", None)
+        if check_services is not None:
+            check_services(previous)
         record = {
-            "schema": 1,
+            "schema": 2,
             "id": str(uuid.uuid4()),
             "from": previous["version"],
             "to": manifest["version"],
+            "package_sha256": previous.get("package_sha256"),
             "phase": "prepared",
         }
         write_json(journal, record)
@@ -82,8 +86,12 @@ def update(root, manifest, actions):
                 ("health-verified", actions.health),
             ):
                 if phase == "migrated":
+                    record["phase"] = "migration-started"
+                    write_json(journal, record)
                     migration_started = True
-                operation()
+                result = operation()
+                if phase == "backup-restored-and-verified" and result:
+                    record["backup"] = result
                 record["phase"] = phase
                 write_json(journal, record)
             # Activation is the final commit point; same data root and identity.

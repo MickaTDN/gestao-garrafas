@@ -10,7 +10,7 @@ from pathlib import Path
 from .crypto_backup import decrypt
 from .maintenance import backup, restore_check
 from .package import UnsafeOperation, digest, refuse_reparse
-from .portable import envelope, material, unlock
+from .portable import envelope, matching_key, material, unlock
 from .runtime import manage, read_state
 from .state import exclusive, write_json
 from .windows import administrator, protect
@@ -48,19 +48,23 @@ def export_backup(root, request):
             raise UnsafeOperation("Há manutenção pendente; cópia manual recusada.")
         state = read_state(root)
         config_path = root / "secrets/recovery-envelope.json"
-        password = request.get("portable_password", "")
-        if not password:
-            from .backup_vault import load
+        from .backup_vault import load, recovery_material
 
-            password = load(root)["password"]
+        password = request.get("portable_password", "")
+        public = (root / "recovery-public.pem").read_bytes()
         if config_path.exists():
             recovery = json.loads(config_path.read_text())
-            pem, phrase = unlock(recovery, password)
+            pem, phrase = unlock(recovery, password) if password else recovery_material(root)
         else:
-            pem, phrase = material(request, state["channel"])
-            recovery = envelope(pem, phrase, password, (root / "recovery-public.pem").read_bytes())
+            if password:
+                pem, phrase = material(request, state["channel"])
+            else:
+                value = load(root)
+                pem, phrase = recovery_material(root, value)
+                password = value["phrase"]
+            recovery = envelope(pem, phrase, password, public)
         # Establish key correspondence even for an existing envelope, BEFORE a dump.
-        envelope(pem, phrase, password, (root / "recovery-public.pem").read_bytes())
+        matching_key(pem, phrase, public)
         encrypted = backup(root, recovery_envelope=recovery, prune=False)
         with tempfile.TemporaryDirectory(dir=root / "backups", prefix=".verify-") as temp:
             plain = Path(temp) / "verified.tar"
@@ -131,7 +135,8 @@ def configure_credential(root, request):
         config = root / "secrets/recovery-envelope.json"
         if config.exists():
             # Never replace an established envelope or silently change its phrase.
-            unlock(json.loads(config.read_text()), password)
+            pem, phrase = unlock(json.loads(config.read_text()), password)
+            matching_key(pem, phrase, (root / "recovery-public.pem").read_bytes())
         else:
             if (root / "secrets" / backup_vault.NAME).exists():
                 initial = backup_vault.load(root)
@@ -151,6 +156,7 @@ def credential_status(root):
     administrator()
     try:
         value = backup_vault.load(root)
-        return {"configured": bool(value.get("password")), "bootstrap": bool(value.get("pem"))}
-    except UnsafeOperation:
+        backup_vault.recovery_material(root, value)
+        return {"configured": True, "bootstrap": bool(value.get("pem"))}
+    except (UnsafeOperation, OSError, ValueError, KeyError, TypeError):
         return {"configured": False, "bootstrap": False}

@@ -27,5 +27,34 @@ Testes preparados: guardas .NET de retry/manifesto adulterado/diário, EXE real
 com pasta órfã adulterada preservada, atualização para destino novo, rejeição
 antecipada autenticada de 1.0→1.1 sem alterações ao root, restauro exato seguido
 de atualização e restantes provas Windows/backup/rollback já existentes.
-Pendente repetir em Windows 11 com os casos reais, UAC e cortes de energia;
-CI Windows Server não substitui homologação física. Sem publicação/merge.
+## Homologação final do #43
+
+Na primeira instalação, escolher uma pasta nova diretamente em Program Files
+ou na raiz de uma unidade fixa NTFS com permissões adequadas. O destino fica
+registado em HKLM e em ProgramData. Atualizações, reposição do programa com o
+mesmo pacote autenticado e desinstalação reutilizam-no. Pastas de tentativas
+incompletas e ficheiros fora do inventário autenticado são preservados.
+
+Em manutenção de atualização interrompida, abrir o instalador autorizado e
+selecionar recuperação. Deixar o ficheiro em branco para procurar a cópia
+anterior comprovada. Comparar identidade, versão, data e resumo de dados,
+isolar a origem e conferir movimentos/exportações posteriores à cópia. O
+assistente pode reutilizar o pacote original ainda presente e autenticado.
+Um diário antigo com `backup-restored-and-verified` pode corresponder a uma
+migração já iniciada. Se faltar uma prova ou a própria recuperação for
+interrompida, preservar ambas as pastas e pedir assistência à informática.
+
+Guardar externamente a cópia portátil e o instalador exato. Guardar a frase
+em local autorizado separado. Para cópias antigas sem credencial portátil,
+conservar a chave cifrada e frase originais ou o kit sintético e respetivo
+código. O cofre DPAPI é recriado no destino depois da verificação.
+
+Nas duas VMs Windows 11, repetir com movimentos de stock, inventários,
+documentos e assinaturas. Conferir os dados e identidade Android antes/depois
+de atualização, reposição e restauro. Testar UAC com outra conta administrativa,
+cofre inacessível, caminho rejeitado e corte de energia durante migração e
+recuperação. Confirmar serviços, exclusividade das portas GVA e ausência de
+impacto no DDN. Registar RAM física, pico de memória comprometida e memória
+disponível durante uso, backup, restauro e atualização com carga representativa.
+Os testes anteriores em VM de 8 GB não mediram estes picos. O mínimo de
+produção de 16 GB permanece enquanto faltar essa evidência.

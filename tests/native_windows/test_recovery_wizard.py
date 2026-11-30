@@ -82,12 +82,14 @@ class RecoveryWizardTests(TestCase):
 
             @contextmanager
             def prepared(*args):
-                yield self.data, self.saved, self.old, self.summary
+                journal_hash = self.summary.get("journal")
+                yield self.data, self.saved, self.old, self.summary, self.release, self.manifest, (b"dummy", "dummy", None), journal_hash
 
             stack.enter_context(patch("native_windows.recovery_wizard.prepared", prepared))
             calls = {}
             for name in (
                 "administrator",
+                "assert_service_ownership",
                 "protect",
                 "disable_all",
                 "stop_all",
@@ -98,6 +100,7 @@ class RecoveryWizardTests(TestCase):
                 "manage",
                 "grants",
                 "activate",
+                "enable_autostart",
                 "health_http",
                 "free_port",
                 "native",
@@ -105,6 +108,7 @@ class RecoveryWizardTests(TestCase):
             ):
                 calls[name] = stack.enter_context(patch("native_windows.recovery_wizard." + name))
             stack.enter_context(patch("native_windows.maintenance.validate_material"))
+            calls["bind_recovered"] = stack.enter_context(patch("native_windows.backup_vault.bind_recovered"))
             stack.enter_context(patch("native_windows.recovery_wizard.exists", return_value=True))
             stack.enter_context(
                 patch("native_windows.recovery_wizard.connection", return_value=MagicMock())
@@ -120,6 +124,7 @@ class RecoveryWizardTests(TestCase):
             yield calls
 
     def test_replacement_preserves_old_cluster_and_disables_machine_specific_publication(self):
+        (self.data / "secrets/backup-vault.dpapi").write_bytes(b"synthetic machine-bound vault")
         with self.boundaries():
             result = restore(
                 self.root,
@@ -139,6 +144,69 @@ class RecoveryWizardTests(TestCase):
         self.assertFalse((self.root / "activation-permit").exists())
         self.assertFalse((self.root / "runtime/wifi/approved").exists())
         self.assertFalse((self.root / "runtime/receiver/approved").exists())
+        self.assertFalse((self.root / "secrets/backup-vault.dpapi").exists())
+
+    def test_interrupted_migration_is_preserved_if_new_recovery_fails(self):
+        from native_windows.package import digest
+
+        journal = self.root / "maintenance.json"
+        journal.write_text('{"phase":"migration-started"}')
+        self.summary["journal"] = digest(journal)
+        with self.boundaries(failing="pg_tool") as calls, self.assertRaises(UnsafeOperation):
+            restore(self.root, self.release, self.manifest, self.request, self.root / "package-policy.json")
+        calls["activate"].assert_not_called()
+        original = next(self.parent.glob("data-Preserved-*"))
+        self.assertEqual((original / "maintenance.json").read_text(), '{"phase":"migration-started"}')
+        self.assertTrue((original / "cluster/precious").is_file())
+        self.assertTrue(journal.is_file())
+
+    def test_interrupted_update_uses_only_the_pinned_verified_receipt(self):
+        from native_windows.recovery_wizard import interrupted_update, update_backup
+
+        backups = self.root / "backups"
+        backups.mkdir()
+        older = backups / "gva-previous.gvabackup"
+        newer = backups / "gva-unrelated.gvabackup"
+        for path, checksum in ((older, "a" * 64), (newer, "b" * 64)):
+            path.write_bytes(b"mock ciphertext")
+            path.with_suffix(".sha256.json").write_text(json.dumps({
+                "sha256": checksum, "authenticated": True, "restore_verified": True,
+            }))
+        journal = self.root / "maintenance.json"
+        journal.write_text(json.dumps({
+            "schema": 2, "phase": "migration-started", "from": "1.0.0", "to": "1.1.0",
+            "backup": {"name": older.name, "sha256": "a" * 64},
+        }))
+        record = interrupted_update(self.root)
+        self.assertEqual(update_backup(self.root, record, None), (older, "a" * 64))
+        older.unlink()
+        with self.assertRaises(UnsafeOperation):
+            update_backup(self.root, record, None)
+
+    def test_vault_failure_keeps_both_clusters_and_blocks_activation(self):
+        with self.boundaries() as calls:
+            calls["bind_recovered"].side_effect = PermissionError("private detail")
+            with self.assertRaisesRegex(UnsafeOperation, "configurar o cofre local"):
+                restore(self.root, self.release, self.manifest, self.request, self.root / "package-policy.json")
+        calls["activate"].assert_not_called()
+        self.assertTrue((self.root / "maintenance.json").is_file())
+        self.assertTrue(next(self.parent.glob("data-Preserved-*"), None).is_dir())
+
+    def test_preview_refuses_inadequate_space_before_touching_live_data(self):
+        from types import SimpleNamespace
+
+        from native_windows.recovery_wizard import preview
+
+        archive = self.parent / "backup.gvabackup"
+        archive.write_bytes(b"mock ciphertext")
+        with (
+            patch("native_windows.recovery_wizard.administrator"),
+            patch("native_windows.recovery_wizard.shutil.disk_usage", return_value=SimpleNamespace(free=0)),
+            self.assertRaisesRegex(UnsafeOperation, "Espaço insuficiente"),
+        ):
+            preview(self.root, self.release, self.manifest, {"archive": str(archive)})
+        self.assertFalse((self.root / "maintenance.json").exists())
+        self.assertTrue((self.root / "cluster/precious").is_file())
 
     def test_restore_and_activation_failure_restore_original_cluster_without_secret_diagnostics(
         self,
