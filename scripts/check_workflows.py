@@ -25,6 +25,18 @@ ARTIFACT_PATHS = {
     "${{ runner.temp }}/gva-native/artifacts/*.exe",
     "${{ runner.temp }}/gva-native/artifacts/SHA256SUMS.txt",
 }
+HOMOLOGATION_GUARD = (
+    "success() && github.event_name == 'workflow_dispatch' && "
+    "github.ref == 'refs/heads/windows-homologacao-final' && "
+    "github.repository == 'MickaTDN/gestao-garrafas'"
+)
+HOMOLOGATION_PATHS = {
+    "${{ runner.temp }}/gva-native/artifacts/" + name
+    for name in (
+        "GVA-synthetic-1.0.0-win-x64.exe", "GVA-synthetic-1.1.0-win-x64.exe",
+        "SHA256SUMS.txt", "PROVENANCE.json",
+    )
+}
 NATIVE_JOB_GUARD = (
     "github.repository == 'MickaTDN/gestao-garrafas' && "
     "(github.event_name != 'pull_request' || "
@@ -112,15 +124,23 @@ def validate(workflow, approved):
                 condition = step.get("if", "").strip()
                 if condition.startswith("${{") and condition.endswith("}}"):
                     condition = condition[3:-2].strip()
-                if condition != ARTIFACT_GUARD:
+                homologation = (
+                    workflow.get("name") == "Native Windows installer"
+                    and name == "windows-native-synthetic"
+                    and condition == HOMOLOGATION_GUARD
+                )
+                if condition != ARTIFACT_GUARD and not homologation:
                     errors.append(prefix + "uploads require manual dispatch on the trusted main ref")
                 if not inputs.get("name", "").startswith("UNAPPROVED-SYNTHETIC-UNSIGNED-"):
                     errors.append(prefix + "test artefacts must be explicitly unapproved and unsigned")
-                if inputs.get("retention-days") != "3":
-                    errors.append(prefix + "test artefact retention must be three days")
-                if set(inputs.get("path", "").splitlines()) != ARTIFACT_PATHS:
-                    if set(inputs.get("path", "").splitlines()) != ARTIFACT_PATHS | {"${{ runner.temp }}/gva-native/artifacts/PROVENANCE.json"}:
-                        errors.append(prefix + "only synthetic installers, checksums and provenance may be uploaded")
+                if inputs.get("retention-days") != ("14" if homologation else "3"):
+                    errors.append(prefix + "incorrect test artefact retention")
+                paths = set(inputs.get("path", "").splitlines())
+                if homologation:
+                    if paths != HOMOLOGATION_PATHS or inputs.get("if-no-files-found") != "error":
+                        errors.append(prefix + "homologation requires the exact pair, checksums and provenance")
+                elif paths not in (ARTIFACT_PATHS, ARTIFACT_PATHS | {"${{ runner.temp }}/gva-native/artifacts/PROVENANCE.json"}):
+                    errors.append(prefix + "only synthetic installers, checksums and provenance may be uploaded")
     return errors
 
 
