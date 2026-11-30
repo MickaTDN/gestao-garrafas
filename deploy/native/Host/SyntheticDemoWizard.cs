@@ -7,7 +7,7 @@ internal static class SyntheticDemoWizard
 {
     internal static string Parent => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GVA-Homologacao");
 
-    internal static int? Show(string channel, string root, string package, Func<string, string, string?, string?, int> run, Func<object, string> requestFile)
+    internal static int? Show(string channel, string root, string package, Func<string, string, string, object, int> run)
     {
         if (channel != "synthetic") return null;
         using var form = new Form { Text = "Demonstração sintética — só VM de homologação", Width = 650, Height = 440, StartPosition = FormStartPosition.CenterScreen };
@@ -32,7 +32,7 @@ internal static class SyntheticDemoWizard
                 await Task.Run(() => {
                     credentials = SyntheticDemo.Generate(channel, SyntheticDemo.Probe(), approved, root, Parent);
                     var request = new { username = credentials.Username, password = credentials.Password, synthetic = true, recovery_key = credentials.RecoveryKey, recovery_password = credentials.RecoveryPassword };
-                    run(Path.Combine(package, "payload"), "install", requestFile(request), package);
+                    run(Path.Combine(package, "payload"), "install", package, request);
                 });
                 ShowCredentials(form, channel, root, credentials!);
                 form.DialogResult = DialogResult.OK; form.Close();

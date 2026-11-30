@@ -42,7 +42,8 @@ internal static class RecoveryWizard
         form.Controls.Add(flow);
         void Label(string text, int height = 45) => flow.Controls.Add(new Label { Text = text, Width = 590, Height = height });
         TextBox Field(string label, bool secret = false) { Label(label); var field = new TextBox { Width = 580, UseSystemPasswordChar = secret }; flow.Controls.Add(field); return field; }
-        Label(recovering ? "Selecione a cópia e a credencial. A recuperação usa um cluster novo e preserva os dados anteriores. Confirme que a instalação de origem está parada." : "Guarde a cópia fora da instalação. O ficheiro é cifrado, autenticado e testado por restauro antes da exportação.", 60);
+        bool interrupted = recovering && File.Exists(Path.Combine(Program.Root, "maintenance.json"));
+        Label(interrupted ? "Deixe a cópia em branco para procurar a cópia local anterior à atualização. Use a credencial original. A instalação e o diário anteriores ficam preservados." : recovering ? "Selecione a cópia e a credencial. A recuperação usa um cluster novo e preserva os dados anteriores. Confirme que a instalação de origem está parada." : "Guarde a cópia e o instalador da mesma versão fora deste computador. Guarde a frase separadamente. A cópia é cifrada, autenticada e testada por restauro.", 60);
         var archive = Field(recovering ? "Cópia .gvabackup" : "Guardar cópia .gvabackup (ficheiro novo)");
         var browse = new Button { Text = "Escolher ficheiro…", Width = 220 };
         browse.Click += (_, _) => {
@@ -103,6 +104,11 @@ internal static class RecoveryWizard
                 } else {
                     var preview = await Task.Run(() => Run(release, "recovery-preview", request, package));
                     string summary = "Origem: " + preview.GetProperty("instance").GetString() + "\nVersão: " + preview.GetProperty("version").GetString() + "\n";
+                    string? date = preview.GetProperty("created_at").GetString();
+                    summary += date != null ? "Data autenticada da cópia: " + date + "\n" : "Data do ficheiro (cópia antiga): " + preview.GetProperty("file_date").GetString() + "\n";
+                    summary += "Manifesto do instalador (SHA-256): " + preview.GetProperty("package_sha256").GetString() + "\n";
+                    var phase = preview.GetProperty("maintenance").GetString();
+                    if (phase != null) summary += phase == "before-migration" ? "Interrupção anterior à migração.\n" : "A migração pode ter alterado o esquema.\n";
                     var labels = new Dictionary<string, string> { ["inventory_reference"] = "Referências", ["inventory_movement"] = "Movimentos e inventários", ["inventory_movementline"] = "Linhas de movimentos", ["inventory_location"] = "Localizações", ["inventory_sector"] = "Setores", ["accounts_user"] = "Utilizadores", ["accounts_accessprofile"] = "Perfis", ["inventory_document"] = "Documentos e assinaturas", ["inventory_auditevent"] = "Registos de auditoria" };
                     foreach (var table in preview.GetProperty("rows").EnumerateObject()) if (labels.TryGetValue(table.Name, out var label)) summary += label + ": " + table.Value.GetInt32() + "\n";
                     summary += "\nTodos os restantes dados persistentes do servidor também serão verificados.\nAlterações posteriores ao backup não estão nesta cópia.\nA instalação anterior será preservada.\nConfirme a conferência dos movimentos e exportações posteriores ao backup: não são reconstruídos automaticamente. A origem anterior deve estar parada e isolada.";

@@ -69,10 +69,29 @@ def protect(path, grants=()):
 
 
 def free_port(port):
+    if port in (55433, 8100, 8447):
+        raise UnsafeOperation("Porta reservada ao DDN WMS; atribua outra porta à GVA.")
     with socket.socket() as sock:
         if os.name == "nt":
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         sock.bind(("127.0.0.1", port))
+
+
+def assert_service_ownership(*releases, expect_none=False):
+    import winreg
+
+    for kind, name in SERVICES.items():
+        if not exists(name):
+            continue
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, rf"SYSTEM\CurrentControlSet\Services\{name}") as key:
+            binary = winreg.QueryValueEx(key, "ImagePath")[0]
+            account = winreg.QueryValueEx(key, "ObjectName")[0]
+        expected = {
+            f'"{Path(release) / "service/GVA.Native.exe"}" --service {kind}'.casefold()
+            for release in releases
+        }
+        if expect_none or binary.casefold() not in expected or account.casefold() != f"NT SERVICE\\{name}".casefold():
+            raise UnsafeOperation("Conflito com um serviço sem propriedade GVA confirmada. Nenhum serviço foi alterado.")
 
 
 def service_state(name):
@@ -179,7 +198,7 @@ def stop_all():
         stop(SERVICES[kind])
 
 
-def activate(root):
+def enabled_services(root):
     for kind in ("postgres", "web", "backup", "publisher", "receiver", "wifi"):
         if kind == "receiver":
             from .sheet_receiver import approved
@@ -199,31 +218,37 @@ def activate(root):
             if not config.is_file() or json.loads(config.read_text()).get("enabled") is not True:
                 continue
         if exists(name):
-            native(
-                [
-                    "sc.exe",
-                    "config",
-                    name,
-                    "start=",
-                    "delayed-auto" if kind != "postgres" else "auto",
-                ]
-            )
-            state = service_state(name)
-            if state not in (2, 4):
-                native(["sc.exe", "start", name])
-            for _ in range(150):
-                status = service_state(name)
-                if status == 4:
-                    break
-                if status == 1:
-                    raise UnsafeOperation(
-                        "O serviço " + kind + " parou: " + service_failure(root, kind)
-                    )
-                time.sleep(1)
-            else:
+            yield kind, name
+
+
+def enable_autostart(root):
+    for kind, name in enabled_services(root):
+        native(["sc.exe", "config", name, "start=", "auto" if kind == "postgres" else "delayed-auto"])
+
+
+def activate(root, *, demand=False):
+    if demand:
+        for _, name in enabled_services(root):
+            native(["sc.exe", "config", name, "start=", "demand"])
+    else:
+        enable_autostart(root)
+    for kind, name in enabled_services(root):
+        state = service_state(name)
+        if state not in (2, 4):
+            native(["sc.exe", "start", name])
+        for _ in range(150):
+            status = service_state(name)
+            if status == 4:
+                break
+            if status == 1:
                 raise UnsafeOperation(
-                    "O serviço " + kind + " não ficou disponível; " + service_failure(root, kind)
+                    "O serviço " + kind + " parou: " + service_failure(root, kind)
                 )
+            time.sleep(1)
+        else:
+            raise UnsafeOperation(
+                "O serviço " + kind + " não ficou disponível; " + service_failure(root, kind)
+            )
 
 
 def service_failure(root, kind):

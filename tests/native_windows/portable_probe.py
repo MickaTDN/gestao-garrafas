@@ -24,7 +24,7 @@ def run(root, directory, key, phrase):
     release = Path(state["release"])
     manifest = json.loads((release.parent / "package.json").read_text())
     archive = directory / ("portable-" + uuid.uuid4().hex + ".gvabackup")
-    credential = "synthetic-portable-" + uuid.uuid4().hex
+    credential = phrase
     from native_windows import backup_vault
     from native_windows.backup_wizard import configure_credential
 
@@ -92,7 +92,9 @@ def run(root, directory, key, phrase):
         if table not in ("inventory_auditevent", "__sequences__"):
             assert after[table] == expected, "Restored table differs: " + table
     assert json.loads((root / "publisher.json").read_text())["enabled"] is False
-    assert not (root / "secrets" / backup_vault.NAME).exists()
+    assert backup_vault.load(root)["password"] == credential
+    after_restore = directory / ("after-restore-" + uuid.uuid4().hex + ".gvabackup")
+    assert export_backup(root, {"destination": str(after_restore)})["sha256"] == digest(after_restore)
     assert not (root / "runtime/wifi/approved").exists()
     assert not (root / "runtime/receiver/approved").exists()
     assert archive.exists()  # Retention/uninstall never owns the selected external file.

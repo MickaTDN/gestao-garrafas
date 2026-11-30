@@ -82,6 +82,8 @@ class UpdateTests(TestCase):
                 with self.assertRaises(RuntimeError):
                     update(self.root, {"version": "1.1.0"}, actions)
                 self.assertTrue(json.loads((self.root / "maintenance.json").read_text())["failed"])
+                if phase == "migrate":
+                    self.assertEqual(json.loads((self.root / "maintenance.json").read_text())["phase"], "migration-started")
                 self.assertNotIn("reverse", actions.calls)
                 if phase == "backup":
                     self.assertNotIn("migrate", actions.calls)

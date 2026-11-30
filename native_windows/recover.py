@@ -27,11 +27,13 @@ def recover(root, release, manifest, request):
     write_json(root / "maintenance.json", {"phase": "recovery-started"})
     with tempfile.TemporaryDirectory(dir=root, prefix=".restore-") as temp:
         plain = Path(temp) / "archive.tar"
+        pem = Path(request["recovery_key"]).read_bytes()
+        phrase = request["recovery_password"]
         metadata = decrypt(
             request["archive"],
             plain,
-            Path(request["recovery_key"]).read_bytes(),
-            request["recovery_password"],
+            pem,
+            phrase,
         )
         if metadata.get("package_sha256") != digest(Path(release).parent / "package.json"):
             raise UnsafeOperation(
@@ -75,6 +77,7 @@ def recover(root, release, manifest, request):
             config = json.loads(publisher.read_text())
             write_json(publisher, {**config, "enabled": False})
         state["release"] = str(release)
+        state["program_dir"] = str(Path(release).parents[2])
         state["uninstalled"] = False
         write_json(root / "installation.json", state)
         configure(root, release, create=True)
@@ -89,6 +92,14 @@ def recover(root, release, manifest, request):
             if not matching_evidence(evidence(conn), saved["evidence"]):
                 raise UnsafeOperation("O restauro difere do original; arranque continua bloqueado.")
         grants(root)
+        from .backup_vault import bind_recovered
+
+        try:
+            bind_recovered(root, state["instance"], pem, phrase)
+        except Exception as error:
+            raise UnsafeOperation(
+                "Restauro conservado. Não foi possível configurar o cofre local; mantenha os serviços parados e guarde a credencial original."
+            ) from error
         write_json(
             root / "recovery-verified.json",
             {
@@ -106,7 +117,7 @@ def approve_recovery(root, request):
     from .install import health_http, wait_database
     from .runtime import manage
     from .state import exclusive
-    from .windows import SERVICES, activate, disable_all, native, stop_all
+    from .windows import SERVICES, activate, disable_all, enable_autostart, native, stop_all
 
     root = Path(root)
     with exclusive(root):
@@ -126,8 +137,10 @@ def approve_recovery(root, request):
             manage(root, "migrate", "--check")
             stop_all()
             (root / "activation-permit").write_text(str(read_state(root)["release"]))
-            activate(root)
+            activate(root, demand=True)
             health_http(root)
+            (root / "activation-permit").unlink()
+            enable_autostart(root)
             write_json(root / "recovery-approved.json", {"identity_and_history_reviewed": True})
             (root / "maintenance.json").unlink()
             (root / "recovery-verified.json").unlink()
@@ -139,35 +152,36 @@ def approve_recovery(root, request):
             (root / "activation-permit").unlink(missing_ok=True)
 
 
-def repair_program(root, release, manifest, request):
-    """Reinstall matching authenticated code after uninstall, without reseeding/migrating."""
+def repair_program(root, release, manifest):
+    """Replace program files with an exact signed package, without reseeding/migrating."""
     from .install import health_http
     from .maintenance import UpdateActions
     from .runtime import manage
     from .state import exclusive
-    from .windows import activate, disable_all, stop_all
+    from .windows import activate, assert_service_ownership, disable_all, enable_autostart, stop_all
 
     root = Path(root)
     with exclusive(root):
         state = read_state(root)
         if (
-            not state.get("uninstalled")
-            or manifest["version"] != state["version"]
+            manifest["version"] != state["version"]
             or digest(Path(release).parent / "package.json") != state.get("package_sha256")
             or (root / "maintenance.json").exists()
         ):
             raise UnsafeOperation(
-                "Repor programa exige a versão exata, desinstalação reconhecida e ausência de manutenção interrompida."
+                "Repor programa exige o pacote exato e ausência de manutenção interrompida."
             )
+        actions = UpdateActions(root, release)
+        assert_service_ownership(state["release"], expect_none=bool(state.get("uninstalled")))
+        state = {**state, "release": str(release), "program_dir": str(Path(release).parents[2])}
         write_json(
             root / "maintenance.json", {"phase": "repair-program", "version": state["version"]}
         )
-        write_json(root / "installation.json", {**state, "release": str(release)})
         try:
-            configure(root, release, create=True)
-            actions = UpdateActions(
-                root, release, request["recovery_key"], request["recovery_password"]
-            )
+            disable_all()
+            stop_all()
+            write_json(root / "installation.json", state)
+            configure(root, release, create=bool(state.get("uninstalled")))
             actions.backup_and_restore_check()
             manage(root, "check", "--fail-level", "WARNING")
             manage(root, "migrate", "--check")  # Never migrates during repair.
@@ -176,8 +190,10 @@ def repair_program(root, release, manifest, request):
                 root / "installation.json", {**state, "release": str(release), "uninstalled": False}
             )
             (root / "activation-permit").write_text(str(release))
-            activate(root)
+            activate(root, demand=True)
             health_http(root)
+            (root / "activation-permit").unlink()
+            enable_autostart(root)
             (root / "maintenance.json").unlink()
         except Exception:
             disable_all()

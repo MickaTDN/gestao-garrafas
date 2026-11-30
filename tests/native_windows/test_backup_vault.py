@@ -23,13 +23,16 @@ class BackupCredentialTests(TestCase):
         original = path.read_bytes()
         with (
             patch("native_windows.backup_wizard.administrator"),
-            patch("native_windows.backup_wizard.unlock") as unlock,
+            patch("native_windows.backup_wizard.unlock", return_value=(b"private", "phrase")) as unlock,
+            patch("native_windows.backup_wizard.matching_key") as match,
             patch("native_windows.backup_vault.save") as save,
         ):
+            (self.root / "recovery-public.pem").write_bytes(b"public")
             configure_credential(
                 self.root, {"portable_password": "synthetic phrase longer than 16"}
             )
             unlock.assert_called_once()
+            match.assert_called_once_with(b"private", "phrase", b"public")
             save.assert_called_once_with(self.root, {"password": "synthetic phrase longer than 16"})
         self.assertEqual(path.read_bytes(), original)
 

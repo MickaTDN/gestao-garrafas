@@ -10,21 +10,24 @@ import shutil
 import tempfile
 import uuid
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
-from .crypto_backup import LIMIT
+from .crypto_backup import LIMIT, decrypt
 from .install import create_cluster, health_http, prepare_acl, wait_database
 from .maintenance import connection, evidence, extract_verified, grants, matching_evidence, pg_tool
-from .package import UnsafeOperation, digest, refuse_reparse, version
-from .portable import decrypt_backup, header
+from .package import UnsafeOperation, digest, refuse_reparse, verify, version
+from .portable import header, matching_key, material
 from .runtime import manage, read_state
 from .state import exclusive, write_json
 from .windows import (
     SERVICES,
     activate,
     administrator,
+    assert_service_ownership,
     configure,
     disable_all,
+    enable_autostart,
     exists,
     free_port,
     native,
@@ -61,7 +64,7 @@ def validate_snapshot(data, metadata, saved, manifest):
             + ". Nenhum dado ou serviço foi alterado. Não são feitas migrações na recuperação."
         )
     for port in (state.get("db_port"), state.get("http_port")):
-        if type(port) is not int or not 1024 <= port <= 65535:
+        if type(port) is not int or not 1024 <= port <= 65535 or port in (55433, 8100, 8447):
             raise UnsafeOperation("Porta inválida no backup.")
     if state["db_port"] == state["http_port"]:
         raise UnsafeOperation("Portas incompatíveis no backup.")
@@ -85,13 +88,82 @@ def validate_snapshot(data, metadata, saved, manifest):
     return state
 
 
+def interrupted_update(root):
+    journal = root / "maintenance.json"
+    if not journal.exists():
+        return None
+    refuse_reparse(journal)
+    record = json.loads(journal.read_text(encoding="utf-8"))
+    if record.get("schema") not in (1, 2) or record.get("phase") not in {
+        "prepared", "services-disabled", "services-stopped", "backup-restored-and-verified",
+        "migration-started", "migrated", "health-verified", "completed",
+    } or not record.get("from") or not record.get("to"):
+        raise UnsafeOperation("Operação interrompida sem prova de recuperação segura. Preserve os dados e contacte a informática.")
+    return record
+
+
+def update_backup(root, record, archive):
+    backups = root / "backups"
+    refuse_reparse(backups)
+    pinned = record.get("backup")
+    if pinned:
+        name = pinned["name"]
+        if Path(name).name != name or Path(name).suffix != ".gvabackup":
+            raise UnsafeOperation("Referência de backup inválida no diário.")
+        candidates = [backups / name]
+    elif archive is None:
+        candidates = sorted(backups.glob("gva-*.gvabackup"), reverse=True)
+    else:
+        candidates = [backups / archive.name]
+    cutoff = (root / "maintenance.json").stat().st_mtime_ns
+    for candidate in candidates:
+        receipt_path = candidate.with_suffix(".sha256.json")
+        refuse_reparse(candidate)
+        refuse_reparse(receipt_path)
+        try:
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+            if not candidate.is_file() or receipt_path.stat().st_mtime_ns > cutoff:
+                continue
+            if receipt.get("authenticated") is True and receipt.get("restore_verified") is True:
+                expected = receipt.get("sha256")
+                if isinstance(expected, str) and len(expected) == 64 and (not pinned or expected == pinned["sha256"]):
+                    return archive or candidate, expected
+        except (OSError, ValueError):
+            continue
+    raise UnsafeOperation("Não foi localizada uma cópia anterior com recibo de restauro verificado. Preserve a instalação interrompida.")
+
+
+def matching_package(root, release, manifest, metadata):
+    package_hash = metadata.get("package_sha256")
+    if package_hash == digest(release.parent / "package.json"):
+        return release, manifest
+    releases = release.parent.parent
+    for package in releases.iterdir():
+        refuse_reparse(package)
+        path = package / "package.json"
+        if not path.is_file() or digest(path) != package_hash:
+            continue
+        return package / "payload", verify(package, root / "package-policy.json")
+    raise UnsafeOperation(
+        "Use o instalador exato que criou esta cópia: versão " + str(version(metadata.get("version")))
+        + ", SHA-256 do manifesto " + str(package_hash) + ". Instalação preservada."
+    )
+
+
 @contextmanager
 def prepared(root, release, manifest, request):
     """Authenticate and validate in a private disposable workspace, before stopping services."""
     root, release = Path(root), Path(release)
     refuse_reparse(root)
     refuse_reparse(release)
-    archive = Path(request["archive"])
+    interrupted = interrupted_update(root)
+    journal_hash = digest(root / "maintenance.json") if interrupted else None
+    archive = Path(request["archive"]) if request.get("archive") else None
+    expected_hash = None
+    if interrupted:
+        archive, expected_hash = update_backup(root, interrupted, archive)
+    if archive is None:
+        raise UnsafeOperation("Selecione uma cópia ou use a cópia anterior à atualização.")
     refuse_reparse(archive)
     archive = archive.resolve()
     if not archive.is_file() or not 1 <= archive.stat().st_size <= LIMIT + 16414:
@@ -101,7 +173,7 @@ def prepared(root, release, manifest, request):
         raise UnsafeOperation(
             "Espaço insuficiente para validar a cópia; instalação existente preservada."
         )
-    if root == archive or root in archive.parents:
+    if not interrupted and (root == archive or root in archive.parents):
         raise UnsafeOperation("Selecione a cópia externa, fora da instalação a recuperar.")
     with tempfile.TemporaryDirectory(prefix="gva-recovery-") as temporary:
         temp = Path(temporary)
@@ -110,30 +182,47 @@ def prepared(root, release, manifest, request):
         # Stable private copy closes file-selection/replacement races; it remains encrypted.
         frozen = temp / "input.gvabackup"
         shutil.copyfile(archive, frozen)
+        backup_hash = digest(frozen)
+        if expected_hash is not None and backup_hash != expected_hash:
+            raise UnsafeOperation("A cópia não corresponde ao recibo da atualização.")
         plain = temp / "archive.tar"
-        metadata = decrypt_backup(frozen, plain, request, manifest["channel"])
+        pem, phrase = material(request, manifest["channel"], frozen)
+        metadata = decrypt(frozen, plain, pem, phrase)
         data = temp / "data"
         saved = extract_verified(plain, data)
+        if interrupted:
+            previous = read_state(root)
+            package_hash = interrupted.get("package_sha256") or (
+                previous.get("package_sha256") if previous.get("version") == interrupted["from"] else None
+            )
+            if (
+                metadata.get("instance") != previous["instance"]
+                or metadata.get("version") != interrupted["from"]
+                or not package_hash or metadata.get("package_sha256") != package_hash
+            ):
+                raise UnsafeOperation("A cópia não corresponde à identidade e versão anteriores à atualização.")
+            release, manifest = matching_package(root, release, manifest, metadata)
         state = validate_snapshot(data, metadata, saved, manifest)
         if state["package_sha256"] != digest(release.parent / "package.json"):
             raise UnsafeOperation(
                 "Use o instalador exato que criou esta cópia. Recupere com essa versão e só depois atualize. Instalação preservada."
             )
         recovery_envelope = header(frozen).get("recovery")
+        matching_key(pem, phrase, (data / "recovery-public.pem").read_bytes())
+        portable_password = None
         if recovery_envelope:
             # Header was authenticated by decrypt_backup; preserve unattended portability.
             write_json(data / "secrets/recovery-envelope.json", recovery_envelope)
-        if (root / "maintenance.json").exists():
-            raise UnsafeOperation(
-                "Há manutenção interrompida. Preserve os dados e peça diagnóstico antes de iniciar outra recuperação."
-            )
+            if not any(request.get(key) for key in ("demo_kit", "recovery_key", "recovery_private_b64")):
+                portable_password = request["credential"]
         current = (
             digest(root / "installation.json") if (root / "installation.json").exists() else None
         )
         binding = {
-            "backup": digest(frozen),
+            "backup": backup_hash,
             "destination": current,
             "package": digest(release.parent / "package.json"),
+            "journal": journal_hash,
         }
         token = hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
         summary = {
@@ -142,6 +231,15 @@ def prepared(root, release, manifest, request):
             "instance": state["instance"],
             "version": state["version"],
             "target_version": manifest["version"],
+            "package_sha256": binding["package"],
+            "created_at": metadata.get("created_at"),
+            "file_date": datetime.fromtimestamp(archive.stat().st_mtime, timezone.utc).isoformat(),
+            "maintenance": (
+                "before-migration" if interrupted["phase"] in {
+                    "prepared", "services-disabled", "services-stopped"
+                } or (interrupted["schema"] == 2 and interrupted["phase"] == "backup-restored-and-verified")
+                else "possibly-migrated"
+            ) if interrupted else None,
             "replaces_existing": current is not None,
             "rows": {
                 name: value["rows"]
@@ -151,12 +249,12 @@ def prepared(root, release, manifest, request):
             "network": "disabled-pending-destination-approval",
             "android_local_preferences": "not-in-server-backup",
         }
-        yield data, saved, state, summary
+        yield data, saved, state, summary, release, manifest, (pem, phrase, portable_password), journal_hash
 
 
 def preview(root, release, manifest, request):
     administrator()
-    with prepared(root, release, manifest, request) as (_, _, _, summary):
+    with prepared(root, release, manifest, request) as (_, _, _, summary, *_):
         return summary
 
 
@@ -169,10 +267,15 @@ def restore(root, release, manifest, request, trust_path):
     refuse_reparse(control)
     control.mkdir(exist_ok=True)
     protect(control)
+    pending = control / "pending.json"
     with (
         exclusive(control),
-        prepared(root, release, manifest, request) as (data, saved, source, summary),
+        prepared(root, release, manifest, request) as (
+            data, saved, source, summary, release, manifest, credential, journal_hash
+        ),
     ):
+        if pending.exists():
+            raise UnsafeOperation("Há uma recuperação interrompida. Mantenha os serviços parados e preserve todas as pastas para a informática.")
         if (
             request.get("confirmed") is not True
             or request.get("token") != summary["token"]
@@ -192,9 +295,11 @@ def restore(root, release, manifest, request, trust_path):
             raise UnsafeOperation(
                 "Existem serviços não pertencentes a uma instalação ativa reconhecida."
             )
+        if registered:
+            assert_service_ownership(previous["release"], release)
         if previous and previous["channel"] != source["channel"]:
             raise UnsafeOperation("Não é permitida a conversão entre testes e produção.")
-        if previous and version(previous["version"]) > version(manifest["version"]):
+        if previous and not journal_hash and version(previous["version"]) > version(manifest["version"]):
             raise UnsafeOperation(
                 "Instalador anterior à instalação existente; recuperação recusada."
             )
@@ -218,18 +323,24 @@ def restore(root, release, manifest, request, trust_path):
         # is required when another application's services occupy these names.
         old_moved = False
         owns_journal = False
+        vault_failed = False
         try:
             if previous:
                 with exclusive(root):
-                    if (root / "maintenance.json").exists():
+                    journal = root / "maintenance.json"
+                    current_journal = digest(journal) if journal.is_file() else None
+                    if current_journal != journal_hash or read_state(root) != previous:
                         raise UnsafeOperation("Outra manutenção está em curso.")
-                    write_json(root / "maintenance.json", record)
-                    owns_journal = True
+                    if journal_hash is None:
+                        write_json(journal, record)
+                        owns_journal = True
                     disable_all()
                     stop_all()
+                    write_json(pending, record)
                 root.rename(preserved)
                 old_moved = True
             else:
+                write_json(pending, record)
                 root.mkdir(exist_ok=False)
             root.mkdir(exist_ok=True)
             protect(root)
@@ -262,6 +373,7 @@ def restore(root, release, manifest, request, trust_path):
             state = {
                 **source,
                 **ports,
+                "program_dir": str(release.parents[2]),
                 "release": str(release),
                 "version": manifest["version"],
                 "package_sha256": digest(release.parent / "package.json"),
@@ -293,6 +405,15 @@ def restore(root, release, manifest, request, trust_path):
 
             validate_material(root)
             grants(root)
+            mark("recovery-vault")
+            from .backup_vault import bind_recovered
+
+            pem, phrase, portable_password = credential
+            try:
+                bind_recovered(root, state["instance"], pem, phrase, portable_password=portable_password)
+            except Exception as error:
+                vault_failed = True
+                raise UnsafeOperation("Não foi possível configurar o cofre local. Mantenha os serviços parados, guarde a credencial original e contacte a informática.") from error
             manage(
                 root,
                 "shell",
@@ -311,12 +432,15 @@ def restore(root, release, manifest, request, trust_path):
             mark("recovery-activation")
             stop_all()
             (root / "activation-permit").write_text(str(release))
-            activate(root)
+            activate(root, demand=True)
             health_http(root)
+            (root / "activation-permit").unlink()
+            enable_autostart(root)
             record.update(
                 phase="completed", restored_instance=source["instance"], network_enabled=False
             )
             write_json(root / ("recovery-" + operation + ".json"), record)
+            pending.unlink()
             (root / "maintenance.json").unlink()
             return {
                 "status": "verified-and-running",
@@ -330,7 +454,7 @@ def restore(root, release, manifest, request, trust_path):
                 disable_all()
                 stop_all()
                 record.update(failed=True, category=type(error).__name__)
-                if old_moved:
+                if old_moved and not journal_hash and not vault_failed:
                     if root.exists():
                         write_json(root / "maintenance.json", record)
                         root.rename(failed)
@@ -357,10 +481,13 @@ def restore(root, release, manifest, request, trust_path):
                             "from native_windows.schema import assert_current; assert_current()",
                         )
                         (root / "activation-permit").write_text(previous["release"])
-                        activate(root)
+                        activate(root, demand=True)
                         health_http(root)
+                        (root / "activation-permit").unlink()
+                        enable_autostart(root)
                     write_json(root / ("recovery-failed-" + operation + ".json"), record)
                     (root / "maintenance.json").unlink(missing_ok=True)
+                    pending.unlink(missing_ok=True)
                 elif root.exists():
                     write_json(root / "maintenance.json", record)
             except Exception:
@@ -370,6 +497,8 @@ def restore(root, release, manifest, request, trust_path):
                 raise UnsafeOperation(
                     "Recuperação interrompida. Os dados anteriores foram preservados; é necessária assistência antes de iniciar serviços."
                 ) from error
+            if vault_failed:
+                raise error
             raise UnsafeOperation(
                 "Recuperação recusada na etapa "
                 + record["phase"]

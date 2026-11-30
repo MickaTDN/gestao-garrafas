@@ -128,6 +128,8 @@ def create_cluster(root):
 def initial(root, release, manifest, request, trust_path):
     administrator()
     root, release = Path(root), Path(release)
+    if (root.with_name(root.name + "-RecoveryControl") / "pending.json").exists():
+        raise UnsafeOperation("Há uma recuperação interrompida. Preserve os dados e contacte a informática.")
     refuse_reparse(root)
     refuse_reparse(release)
     if root.exists() and any(root.iterdir()):
@@ -152,7 +154,7 @@ def initial(root, release, manifest, request, trust_path):
         )
     private, public = create_recovery_key(request["recovery_password"])
     for port in (request.get("db_port", 55432), request.get("http_port", 8765)):
-        if type(port) is not int or not 1024 <= port <= 65535:
+        if type(port) is not int or not 1024 <= port <= 65535 or port in (55433, 8100, 8447):
             raise UnsafeOperation("Porta inválida.")
         free_port(port)
     if request.get("db_port", 55432) == request.get("http_port", 8765):
@@ -169,6 +171,7 @@ def initial(root, release, manifest, request, trust_path):
         "version": manifest["version"],
         "package_sha256": digest(release.parent / "package.json"),
         "release": str(release),
+        "program_dir": str(release.parents[2]),
         "channel": manifest["channel"],
         "postgres_major": 17,
         "database": "gva_native_synthetic" if request["synthetic"] else "gva_native",
@@ -208,9 +211,14 @@ def initial(root, release, manifest, request, trust_path):
         protect(recovery)
         mark("acl")
         prepare_acl(root)
-        from .backup_vault import save
+        from .backup_vault import bind_recovered
+        from .portable import envelope
 
-        save(root, {"pem": private.decode(), "phrase": request["recovery_password"]})
+        phrase = request["recovery_password"]
+        portable = root / "secrets/recovery-envelope.json"
+        write_json(portable, envelope(private, phrase, phrase, public))
+        protect(portable, [("backup", "R")])
+        bind_recovered(root, state["instance"], private, phrase, portable_password=phrase)
         mark("cluster-bootstrap")
         create_cluster(root)
         mark("django-migrations")
