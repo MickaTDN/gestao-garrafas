@@ -1,7 +1,9 @@
 """Fresh-install bootstrap; never adopts a pre-existing directory or database."""
 
 import json
+import os
 import secrets
+import subprocess
 import time
 import uuid
 from pathlib import Path
@@ -15,6 +17,35 @@ from .package import UnsafeOperation, digest, refuse_reparse
 from .runtime import manage, read_state
 from .state import write_json
 from .windows import SERVICES, activate, administrator, configure, free_port, native, protect
+
+
+def run_provision(release, request, *, root=None):
+    from .runtime import environment
+
+    release = Path(release)
+    command = [str(release / "python/python.exe"), "-s", "-B", "-m", "native_windows.provision"]
+    if root is None:
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith(("DJANGO_", "DB_", "PG", "GVA_", "GG_", "PYTHON", "APP_ENV"))}
+        # windows_native inherits the validators from this module. No state,
+        # database connection or secrets are needed to load them.
+        env.update(DJANGO_SETTINGS_MODULE="config.settings", DJANGO_SECRET_KEY="local-validation-only", DB_ENGINE="sqlite")
+        command.append("--validate")
+    else:
+        env = environment(root, owner=True)
+    env.update(PYTHONPATH=str(release / "app"), PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+    try:
+        result = subprocess.run(
+            command, input=json.dumps({key: request.get(key) for key in ("username", "password", "synthetic")}),
+            env=env, cwd=release / "app", text=True, encoding="utf-8", stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE, timeout=120,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise UnsafeOperation("Tempo limite ao preparar a conta inicial. Verifique a disponibilidade do PostgreSQL se a instalação já estiver em curso.") from error
+    if result.returncode == 2:
+        raise UnsafeOperation(result.stderr.strip()[:1024])
+    if result.returncode:
+        raise UnsafeOperation("Falha ao validar ou gravar a conta inicial. Verifique a integridade do pacote e, se existir um diário, preserve a instalação para retoma.")
 
 
 def prepare_acl(root):
@@ -134,10 +165,7 @@ def initial(root, release, manifest, request, trust_path):
     refuse_reparse(release)
     if root.exists() and any(root.iterdir()):
         raise UnsafeOperation("A pasta privada já existe. Instalação recusada; não foi adotada.")
-    if len(request.get("password", "")) < 12 or not request.get("username"):
-        raise UnsafeOperation(
-            "Indique a conta inicial e uma palavra-passe de pelo menos 12 caracteres."
-        )
+    run_provision(release, request)
     if manifest["channel"] == "synthetic" and not request["synthetic"]:
         raise UnsafeOperation("O instalador de validação só permite dados fictícios.")
     recovery = Path(request["recovery_key"])
@@ -227,28 +255,8 @@ def initial(root, release, manifest, request, trust_path):
         manage(root, "migrate", "--noinput")
         mark("sql-grants")
         grants(root)
-        # Dedicated GUI supplies input on stdin; credentials never appear in process arguments.
-        import subprocess
-
-        from .runtime import environment
-
         mark("account-provisioning")
-        subprocess.run(
-            [str(release / "python/python.exe"), "-B", "-m", "native_windows.provision"],
-            input=json.dumps(
-                {
-                    "username": request["username"],
-                    "password": request["password"],
-                    "synthetic": request["synthetic"],
-                }
-            ).encode(),
-            env=environment(root, owner=True),
-            cwd=release / "app",
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=120,
-        )
+        run_provision(release, request, root=root)
         mark("android-identity")
         manage(root, "vertente_setup", "--directory", str(root / "signing"))
         mark("django-check")

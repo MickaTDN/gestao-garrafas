@@ -51,6 +51,8 @@ def main():
         choices=(
             "verify",
             "install",
+            "validate-account",
+            "resume-initial",
             "update",
             "repair",
             "service",
@@ -109,6 +111,8 @@ def main():
     if args.action in (
         "verify",
         "install",
+        "validate-account",
+        "resume-initial",
         "update",
         "repair",
         "recover",
@@ -122,12 +126,12 @@ def main():
             if (root / "installation.json").exists()
             else None
         )
-        trust_path = root / "package-policy.json" if installed else Path(args.trust)
+        trust_path = root / "package-policy.json" if installed and args.action != "resume-initial" else Path(args.trust)
         manifest = verify(
             args.package,
             trust_path,
             installed=installed
-            if args.action not in ("recover", "recovery-preview", "recovery-restore")
+            if args.action not in ("recover", "recovery-preview", "recovery-restore", "validate-account", "resume-initial")
             else None,
             allow_repair=args.action == "repair",
         )
@@ -170,10 +174,17 @@ def main():
             else restore(root, release, manifest, request, trust_path)
         )
         print(json.dumps(result))
-    elif args.action == "install":
-        from .install import initial
+    elif args.action in ("install", "validate-account", "resume-initial"):
+        from .install import initial, run_provision
 
-        initial(root, release, manifest, request, trust_path)
+        if args.action == "validate-account":
+            run_provision(release, request)
+        elif args.action == "resume-initial":
+            from .initial_resume import resume
+
+            resume(root, release, manifest, request, trust_path)
+        else:
+            initial(root, release, manifest, request, trust_path)
     elif args.action == "repair" or (args.action == "update" and installed.get("uninstalled") is True):
         from .recover import repair_program
 

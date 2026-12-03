@@ -9,8 +9,7 @@ internal static class RecoveryWizard
     // Anonymous stdin pipe: credentials never become command arguments or request files.
     internal static JsonElement Run(string release, string action, object request, string? package = null)
     {
-        string trust = Path.Combine(Path.GetTempPath(), "gva-public-trust-" + Guid.NewGuid() + ".json");
-        File.WriteAllText(trust, Program.Trust.GetRawText());
+        string trust = Program.WritePublicTrust(release);
         try {
             var info = new ProcessStartInfo(Path.Combine(release, "python", "python.exe")) {
                 WorkingDirectory = Path.Combine(release, "app"), UseShellExecute = false, CreateNoWindow = true,
@@ -30,7 +29,7 @@ internal static class RecoveryWizard
         } finally { File.Delete(trust); }
     }
 
-    internal static bool Show(string release, bool recovering, string? package = null)
+    internal static bool Show(string release, bool recovering, string? package = null, Func<string>? publish = null)
     {
         bool configured = false;
         if (!recovering) {
@@ -118,7 +117,11 @@ internal static class RecoveryWizard
                     review.Controls.Add(rows); review.Controls.Add(accept); accept.Click += (_, _) => review.DialogResult = DialogResult.OK;
                     if (review.ShowDialog(form) != DialogResult.OK) return;
                     request["confirmed"] = true; request["source_offline"] = true; request["confirmed_identity_history"] = true; request["token"] = preview.GetProperty("token").GetString();
-                    await Task.Run(() => Run(release, "recovery-restore", request, package));
+                    await Task.Run(() => {
+                        if (publish == null) return Run(release, "recovery-restore", request, package);
+                        string destination = publish();
+                        return Run(Path.Combine(destination, "payload"), "recovery-restore", request, destination);
+                    });
                     MessageBox.Show(form, "Recuperação verificada. Aplicação e backups disponíveis neste computador. Dados anteriores preservados. Acesso Wi-Fi aguarda aprovação de rede.");
                     complete = true;
                 }

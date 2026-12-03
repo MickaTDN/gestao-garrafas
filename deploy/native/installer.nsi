@@ -53,6 +53,7 @@ Var Result
 Var Arguments
 Var CIRequest
 Var ReleaseName
+Var StageRoot
 Function ProgramDirectoryShow
   IfFileExists "$PLUGINSDIR\program-fixed.txt" 0 +2
   Abort
@@ -150,6 +151,32 @@ Function .onInit
   ${EndIf}
 FunctionEnd
 Section "Instalar ou atualizar"
+  IfFileExists "$PLUGINSDIR\fresh.txt" 0 program_install
+  ClearErrors
+  ExecWait '"$PLUGINSDIR\GVA.Native.exe" --fresh-stage "$PLUGINSDIR"' $Result
+  ${If} ${Errors}
+    StrCpy $Result 1
+  ${EndIf}
+  ${If} $Result != 0
+    Call ShowFailure
+    Abort
+  ${EndIf}
+  FileOpen $0 "$PLUGINSDIR\stage-path.txt" r
+  FileRead $0 $StageRoot
+  FileClose $0
+  ${If} $StageRoot == ""
+    SetErrorLevel 1
+    Abort "Não foi possível preparar a pasta privada temporária."
+  ${EndIf}
+  SetOutPath "$StageRoot\package"
+  StrCpy $Arguments '--fresh-wizard "$StageRoot" "$INSTDIR"'
+!if "${Channel}" == "synthetic"
+  ${If} $CIRequest != ""
+    StrCpy $Arguments '$Arguments "$CIRequest"'
+  ${EndIf}
+!endif
+  Goto extract_package
+  program_install:
   ClearErrors
   ExecWait '"$PLUGINSDIR\GVA.Native.exe" --program-target "$PLUGINSDIR\package.json" "$INSTDIR"' $Result
   ${If} ${Errors}
@@ -169,19 +196,37 @@ Section "Instalar ou atualizar"
     SetErrorLevel 1
     Abort "Não se substituem versões já instaladas."
   SetOutPath "$INSTDIR\releases\$ReleaseName"
-  File /r "${Bundle}\*"
   StrCpy $Arguments '--wizard "$INSTDIR\releases\$ReleaseName"'
 !if "${Channel}" == "synthetic"
   ${If} $CIRequest != ""
     StrCpy $Arguments '--ci-wizard "$INSTDIR\releases\$ReleaseName" "$CIRequest"'
   ${EndIf}
 !endif
+  extract_package:
   ClearErrors
-  ExecWait '"$INSTDIR\releases\$ReleaseName\payload\host\GVA.Native.exe" $Arguments' $Result
+  File /r "${Bundle}\*"
   ${If} ${Errors}
+    ${If} $StageRoot != ""
+      SetOutPath "$PLUGINSDIR"
+      ExecWait '"$PLUGINSDIR\GVA.Native.exe" --discard-fresh-stage "$StageRoot"'
+    ${EndIf}
     StrCpy $Result 1
     Call ShowFailure
     Abort
+  ${EndIf}
+  ClearErrors
+  ${If} $StageRoot != ""
+    ExecWait '"$PLUGINSDIR\GVA.Native.exe" $Arguments' $Result
+    ${If} ${Errors}
+      StrCpy $Result 1
+    ${EndIf}
+    SetOutPath "$PLUGINSDIR"
+    ExecWait '"$PLUGINSDIR\GVA.Native.exe" --discard-fresh-stage "$StageRoot"'
+  ${Else}
+    ExecWait '"$INSTDIR\releases\$ReleaseName\payload\host\GVA.Native.exe" $Arguments' $Result
+    ${If} ${Errors}
+      StrCpy $Result 1
+    ${EndIf}
   ${EndIf}
   ${If} $Result == 20
     ; Assisted recovery has reactivated the exact original package. Existing
@@ -189,6 +234,10 @@ Section "Instalar ou atualizar"
     Goto installer_done
   ${EndIf}
   ${If} $Result != 0
+    ${If} $Result >= 10
+      Call ShowFailure
+      Abort
+    ${EndIf}
     SetErrorLevel 1
     Abort "Operação incompleta. Dados conservados; contacte a informática. Não inicie código antigo após migrações."
   ${EndIf}

@@ -68,15 +68,16 @@ def main(directory):
     host_error = directory / "host-error.txt"
     program = Path(os.environ["ProgramFiles"]) / "GVA Homologacao CI"
 
-    def install(version, *, automatic_update=False, target=None, expected=0):
+    def install(version, *, automatic_update=False, target=None, expected=0, password="Synthetic-only-validation-390127!", resume=False):
         log("::notice::Native smoke: installing " + version)
         request = directory / f"request-{version}.json"
         request.write_text(
             json.dumps(
                 {
                     "username": "synthetic-ci-admin",
-                    "password": "Synthetic-only-validation-390127!",
+                    "password": password,
                     "synthetic": True,
+                    "confirmed": resume,
                     **({"recovery_key": str(key)} if not automatic_update else {}),
                     **({"recovery_password": phrase} if not automatic_update else {}),
                 }
@@ -94,8 +95,54 @@ def main(directory):
         )
 
     install("1.0.0", target=directory, expected=14)
-    with sample_memory("fresh installation"):
-        install("1.0.0", target=program)
+    for password in ("12345678901234567890", "password", "synthetic-ci-admin"):
+        install("1.0.0", target=program, expected=1, password=password)
+        assert "Palavra-passe recusada" in host_error.read_text(encoding="utf-8-sig")
+        assert password not in host_error.read_text(encoding="utf-8-sig")
+        assert not root.exists() and not program.exists() and not key.exists()
+
+    from unittest.mock import patch
+
+    from native_windows.install import initial, run_provision
+    from native_windows.package import UnsafeOperation, verify
+    from native_windows.windows import SERVICES, exists, native, protect
+
+    assert not any(exists(name) for name in SERVICES.values())
+    legacy = program / "releases/1.0.0"
+    legacy.parent.mkdir(parents=True)
+    for folder in (program, legacy.parent):
+        protect(folder)
+        native(["icacls.exe", folder, "/setowner", "*S-1-5-32-544"])
+        native(["icacls.exe", folder, "/grant:r", "*S-1-5-32-545:(OI)(CI)RX"])
+    shutil.copytree(directory / "package-1.0.0", legacy)
+    old_policy = directory / "policy.json"
+    request = {
+        "username": "synthetic-ci-admin", "password": "Synthetic-only-validation-390127!",
+        "synthetic": True, "recovery_key": str(key), "recovery_password": phrase,
+    }
+
+    def fail_provision(release, request, *, root=None):
+        if root is not None:
+            raise UnsafeOperation("Falha sintética na etapa de provisionamento")
+        run_provision(release, request)
+
+    with patch("native_windows.install.run_provision", side_effect=fail_provision):
+        try:
+            initial(root, legacy / "payload", verify(legacy, old_policy), request, old_policy)
+        except UnsafeOperation as error:
+            assert "account-provisioning" in str(error)
+        else:
+            raise AssertionError("Expected an interrupted first installation")
+    journal = root / "maintenance.json"
+    assert json.loads(journal.read_text()) == {"failed": True, "phase": "account-provisioning", "version": "1.0.0"}
+    original = json.loads((root / "installation.json").read_text())
+    vault = root / "secrets/backup-vault.dpapi"
+    preserved = {path: path.read_bytes() for path in (vault, root / "recovery-public.pem", key)}
+    with sample_memory("first installation resume"):
+        install("1.0.0", target=program, resume=True)
+    assert not journal.exists()
+    assert json.loads((root / "installation.json").read_text())["instance"] == original["instance"]
+    assert all(path.read_bytes() == value for path, value in preserved.items())
     log("::notice::Native smoke: initial installation complete")
     state = json.loads((root / "installation.json").read_text())
     assert Path(state["program_dir"]) == program

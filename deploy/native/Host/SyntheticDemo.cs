@@ -60,14 +60,15 @@ internal static class SyntheticDemo
         }
     }
 
-    internal static DemoCredentials Generate(string channel, DemoMachine machine, bool confirmed, string root, string privateParent)
+    internal static DemoCredentials Generate(string channel, DemoMachine machine, bool confirmed, string root, string privateParent, Action<string, string>? validate = null)
     {
         Guard(channel, machine, confirmed, System.IO.Directory.Exists(root));
         RefuseReparse(privateParent);
-        System.IO.Directory.CreateDirectory(privateParent); Protect(privateParent, true);
         string directory = Path.Combine(privateParent, Guid.NewGuid().ToString("N"));
-        System.IO.Directory.CreateDirectory(directory); Protect(directory, true);
         var data = new DemoCredentials("demo_" + Convert.ToHexString(RandomNumberGenerator.GetBytes(12)).ToLowerInvariant(), "Va!" + Token(), Token(), Path.Combine(directory, "recovery.pem"), Token(), directory);
+        validate?.Invoke(data.Username, data.Password);
+        System.IO.Directory.CreateDirectory(privateParent); Protect(privateParent, true);
+        System.IO.Directory.CreateDirectory(directory); Protect(directory, true);
         byte[] plain = JsonSerializer.SerializeToUtf8Bytes(data);
         try { File.WriteAllBytes(Path.Combine(directory, "demo.vault"), WindowsVault.Transform(plain, protect: true)); }
         finally { CryptographicOperations.ZeroMemory(plain); }

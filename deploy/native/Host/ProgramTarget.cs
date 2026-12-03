@@ -47,7 +47,7 @@ internal static class ProgramTarget
 
     static bool Trusted(SecurityIdentifier sid) => sid.Equals(Admin) || sid.Equals(SystemUser) || sid.Value == TrustedInstaller;
 
-    static void CheckAcl(DirectoryInfo directory, bool volumeRoot = false)
+    internal static void CheckAcl(DirectoryInfo directory, bool volumeRoot = false)
     {
         if ((directory.Attributes & FileAttributes.ReparsePoint) != 0) throw new UnauthorizedAccessException();
         var acl = directory.GetAccessControl(AccessControlSections.Access | AccessControlSections.Owner);
@@ -97,12 +97,12 @@ internal static class ProgramTarget
         }
     }
 
-    internal static void Create(string path)
+    internal static void Create(string path, bool administratorsOnly = false)
     {
         var acl = new DirectorySecurity();
         acl.SetOwner(Admin);
         acl.SetAccessRuleProtection(true, false);
-        foreach (var sid in new[] { Admin, SystemUser, Users })
+        foreach (var sid in administratorsOnly ? new[] { Admin, SystemUser } : new[] { Admin, SystemUser, Users })
             acl.AddAccessRule(new FileSystemAccessRule(sid, sid.Equals(Users) ? FileSystemRights.ReadAndExecute : FileSystemRights.FullControl,
                 InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
         // A non-elevated token belonging to the owner of an extracted child must
