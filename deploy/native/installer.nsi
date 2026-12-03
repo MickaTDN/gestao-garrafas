@@ -3,6 +3,7 @@ Unicode true
 !include "MUI2.nsh"
 !include "x64.nsh"
 !include "WinVer.nsh"
+!include "WindowsGate.nsh"
 !include "FileFunc.nsh"
 !include "TextFunc.nsh"
 !include "WinMessages.nsh"
@@ -119,14 +120,7 @@ Function .onInit
   ${EndIf}
   SetRegView 64
   SetShellVarContext all
-  ${IfNot} ${RunningX64}
-    MessageBox MB_ICONSTOP "É necessário Windows x64." /SD IDOK
-    Abort
-  ${EndIf}
-  ${IfNot} ${AtLeastWin11}
-    MessageBox MB_ICONSTOP "É necessário Windows 11 (ou ambiente descartável compatível de CI)." /SD IDOK
-    Abort
-  ${EndIf}
+  !insertmacro GvaCheckWindows
   InitPluginsDir
   SetOutPath "$PLUGINSDIR"
   File /oname=GVA.Native.exe "${Bundle}\payload\host\GVA.Native.exe"

@@ -58,3 +58,23 @@ impacto no DDN. Registar RAM física, pico de memória comprometida e memória
 disponível durante uso, backup, restauro e atualização com carga representativa.
 Os testes anteriores em VM de 8 GB não mediram estes picos. O mínimo de
 produção de 16 GB permanece enquanto faltar essa evidência.
+
+## Ensaio físico no Clevo com Windows 10 22H2
+
+1. Confirmar Windows 10 Home x64, build 19045, atualizações de segurança e
+   espaço livre nas unidades do programa, ProgramData e temporários. Isolar o
+   Clevo da rede de produção. Conferir os hashes e guardar juntos os dois EXEs
+   sintéticos da mesma execução. Se o sistema bloquear a execução, registar a
+   mensagem e suspender o ensaio.
+2. No 1.0.0, escolher configuração manual e dados fictícios. Confirmar UAC
+   com outra conta administrativa, pasta NTFS protegida, serviços após
+   reinício e recusa de cofre inválido. Se os gateways forem ensaiados, usar
+   rede de teste e validar TLS 1.2/mTLS, incluindo recusa de cliente sem
+   certificado autorizado e de certificado revogado.
+3. Reutilizar o ciclo do #46 com movimentos fictícios: backups repetidos,
+   atualização 1.0.0 → 1.1.0, restauro exato em destino isolado, recuperação
+   após interrupção, reparação e desinstalação/reinstalação. Comparar stocks,
+   documentos, assinaturas e identidade, verificar o isolamento do DDN e
+   registar RAM, paginação e espaço livre. CI Windows Server e a matriz de
+   admissão NSIS não substituem este ensaio. A produção continua a exigir
+   Windows 11 e os requisitos originais.

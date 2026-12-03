@@ -27,7 +27,8 @@ ARTIFACT_PATHS = {
 }
 HOMOLOGATION_GUARD = (
     "success() && github.event_name == 'workflow_dispatch' && "
-    "github.ref == 'refs/heads/windows-homologacao-final' && "
+    "(github.ref == 'refs/heads/windows-homologacao-final' || "
+    "github.ref == 'refs/heads/windows10-synthetic') && "
     "github.repository == 'MickaTDN/gestao-garrafas'"
 )
 HOMOLOGATION_PATHS = {
