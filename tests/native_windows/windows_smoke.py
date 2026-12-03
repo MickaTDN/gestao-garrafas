@@ -95,7 +95,7 @@ def main(directory):
         )
 
     install("1.0.0", target=directory, expected=14)
-    for password in ("12345678901234567890", "password", "synthetic-ci-admin"):
+    for password in ("12345678901234567890", "q1w2e3r4t5y6", "synthetic-ci-admin"):
         install("1.0.0", target=program, expected=1, password=password)
         assert "Palavra-passe recusada" in host_error.read_text(encoding="utf-8-sig")
         assert password not in host_error.read_text(encoding="utf-8-sig")
@@ -123,8 +123,9 @@ def main(directory):
 
     def fail_provision(release, request, *, root=None):
         if root is not None:
-            raise UnsafeOperation("Falha sintética na etapa de provisionamento")
-        run_provision(release, request)
+            # Reproduce the old form/provisioning mismatch in the CI fixture.
+            request = {**request, "password": "12345678901234567890"}
+        run_provision(release, request, root=root)
 
     with patch("native_windows.install.run_provision", side_effect=fail_provision):
         try:

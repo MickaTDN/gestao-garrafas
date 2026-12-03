@@ -68,7 +68,7 @@ static class Program
                     if (action == "install") Run(release, "validate-account", package, requestData.RootElement);
                     string destination = Publish();
                     return Run(Path.Combine(destination, "payload"), action, destination, requestData.RootElement);
-                } catch (Exception error) { WriteCiFailure(error); return error is InstallerError blocked ? blocked.Code : 1; }
+                } catch (Exception error) { WriteCiFailure(error); return InstallerExitCode(error); }
                 finally { File.Delete(args[3]); }
             }
             if (args.Length == 1 && (args[0] == "--backup-wizard" || args[0] == "--recovery-wizard")) {
@@ -92,13 +92,7 @@ static class Program
             if (args.Length > 0 && args[0] is "--preflight" or "--program-target" or "--uninstall" or "--fresh-stage" or "--discard-fresh-stage")
             {
                 WriteCiFailure(error);
-                return error switch {
-                    InstallerError blocked => blocked.Code,
-                    UnauthorizedAccessException => 14,
-                    CryptographicException or JsonException or FormatException => 11,
-                    IOException io when (io.HResult & 0xFFFF) is 39 or 112 => 13,
-                    _ => 1,
-                };
+                return InstallerExitCode(error);
             }
             if (args.Length > 0 && (args[0] == "--ci-wizard" || args[0] == "--fresh-wizard" && args.Length == 4)) {
                 WriteCiFailure(error);
@@ -108,6 +102,14 @@ static class Program
             return 1;
         }
     }
+
+    static int InstallerExitCode(Exception error) => error switch {
+        InstallerError blocked => blocked.Code,
+        UnauthorizedAccessException => 14,
+        CryptographicException or JsonException or FormatException => 11,
+        IOException io when (io.HResult & 0xFFFF) is 39 or 112 => 13,
+        _ => 1,
+    };
 
     static void WriteCiFailure(Exception error)
     {
