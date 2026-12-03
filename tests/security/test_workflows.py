@@ -30,13 +30,15 @@ class WorkflowSecurityTests(unittest.TestCase):
             with self.subTest(workflow=path.name):
                 self.assertEqual(validate(load_workflow(path.read_text()), self.approved), [])
 
-    def test_homologation_upload_cannot_run_on_pr_or_upload_a_wildcard(self):
+    def test_homologation_upload_requires_authorized_event_ref_and_paths(self):
         workflow = load_workflow((ROOT / ".github/workflows/windows-native.yml").read_text())
-        for mutation in ("event", "path"):
+        for mutation in ("event", "ref", "path"):
             candidate = copy.deepcopy(workflow)
             step = next(step for step in candidate["jobs"]["windows-native-synthetic"]["steps"] if step.get("with", {}).get("retention-days") == "14")
             if mutation == "event":
                 step["if"] = step["if"].replace("workflow_dispatch", "pull_request")
+            elif mutation == "ref":
+                step["if"] = step["if"].replace("refs/heads/windows10-synthetic", "refs/heads/unreviewed")
             else:
                 step["with"]["path"] += "${{ runner.temp }}/gva-native/artifacts/*.exe\n"
             self.assertTrue(validate(candidate, self.approved))

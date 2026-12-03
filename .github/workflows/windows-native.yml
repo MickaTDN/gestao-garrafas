@@ -35,6 +35,8 @@ jobs:
         run: dotnet run --project tests/native_windows/HostTests/HostTests.csproj --configuration Release
       - name: Install pinned NSIS compiler
         run: choco install nsis --version=3.11 --yes --no-progress
+      - name: NSIS OS admission matrix for synthetic and release channels
+        run: uv run python tests/native_windows/windows_gate_probe.py 'C:\Program Files (x86)\NSIS\makensis.exe'
       - name: Native updater and Windows encoding regression tests (no installation)
         run: uv run python tests/native_windows/run_unit_tests.py
       - name: Real NTFS and virtual-service ACL safeguards (fresh synthetic files)
@@ -78,7 +80,7 @@ jobs:
         run: uv run python tests/native_windows/windows_smoke.py "$env:RUNNER_TEMP\gva-native"
       - name: Record synthetic provenance after the Windows suite succeeds
         if: >-
-          success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/windows-homologacao-final' && github.repository == 'MickaTDN/gestao-garrafas'
+          success() && github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/windows-homologacao-final' || github.ref == 'refs/heads/windows10-synthetic') && github.repository == 'MickaTDN/gestao-garrafas'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -101,11 +103,12 @@ jobs:
             repository = $env:GITHUB_REPOSITORY
             authority_policy_sha256 = (Get-FileHash (Join-Path $root 'policy.json') -Algorithm SHA256).Hash.ToLowerInvariant()
             hosted_windows_validation = 'passed'; manual_windows11_homologation = 'pending'
+            manual_windows10_22h2_homologation = 'pending'
             installers = $installers
           } | ConvertTo-Json -Depth 4 | Set-Content -Encoding ascii (Join-Path $artifacts 'PROVENANCE.json')
-      - name: Retain the verified synthetic pair for Windows 11 homologation
+      - name: Retain the verified synthetic pair for physical homologation
         if: >-
-          success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/windows-homologacao-final' && github.repository == 'MickaTDN/gestao-garrafas'
+          success() && github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/windows-homologacao-final' || github.ref == 'refs/heads/windows10-synthetic') && github.repository == 'MickaTDN/gestao-garrafas'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: UNAPPROVED-SYNTHETIC-UNSIGNED-${{ github.run_id }}-${{ github.run_attempt }}
