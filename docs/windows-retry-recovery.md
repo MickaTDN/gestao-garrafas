@@ -100,3 +100,52 @@ produção de 16 GB permanece enquanto faltar essa evidência.
    e pedir assistência. A retoma bloqueia se detetar contas ou outros dados
    operacionais e não recria o cluster. Não apagar o diário, o programa antigo,
    as chaves ou o cofre.
+
+### Frase perdida — quarentena sintética no mesmo Windows
+
+Confirme o SHA-256 do novo instalador sintético **1.0.0**. Este procedimento
+destina-se à falha `account-provisioning` no Clevo, com os seis serviços GVA
+parados e desativados e programa e dados GVA na mesma unidade fixa NTFS.
+Mantenha o PEM original no seu suporte externo. O assistente não o solicita
+e não abre o cofre antigo. Reserve espaço para uma cópia integral além dos
+originais.
+
+Prepare um JSON com caminhos absolutos e reais e os **nomes de serviço**
+(não os nomes de apresentação). Substitua todos os valores abaixo pelo
+inventário confirmado no Clevo. `runtime` deve abranger o executável dos
+titulares das quatro portas se estes não estiverem em `program` (por
+exemplo o runtime de contentores). Caso as categorias estejam distribuídas
+por vários volumes fora dos caminhos declarados ou não consiga confirmar
+o inventário, solicite revisão da informática antes de avançar.
+
+```json
+{
+  "paths": {
+    "program": "C:\\DDN\\programa",
+    "data": "C:\\DDN\\dados",
+    "certificates": "C:\\DDN\\certificados",
+    "backups": "D:\\DDN\\backups",
+    "runtime": "C:\\DDN\\runtime"
+  },
+  "services": ["NomeRealDoServicoDDN"]
+}
+```
+
+Abra o novo EXE com a opção `/QuarentenaSintetica` (sem `/S`) e aceite o
+UAC. No assistente selecione o JSON, confira manifesto, identidade e
+destinos e digite a identidade completa para confirmar. A pré-visualização
+não altera o programa, ProgramData, registos ou serviços. A operação compara
+conteúdo e DACLs da cópia e dos originais e verifica os titulares das portas
+55433, 8100, 8447 e 8480 e os serviços declarados. Não lê bases, chaves,
+certificados ou backups do DDN. Mantém o caminho de programa GVA registado
+para o novo instalador e remove apenas as seis matrículas GVA verificadas.
+
+Após sucesso, guarde `completed.json` e os originais e cópias em
+`%ProgramData%\GestaoVertenteAveludada-Teste-QuarantineControl`. Volte a
+abrir o **mesmo 1.0.0 sem a opção**, e use dados fictícios, uma conta e uma
+frase de recuperação novas e um **novo caminho PEM**. Confirme a nova
+identidade, a aplicação local e um backup. Se houver divergência, falta de
+espaço, matrícula pendente, interrupção ou subsistir `pending.json`, pare.
+Guarde o registo e todas as árvores existentes e peça assistência. A
+quarentena parcial não se repete automaticamente. Não mova o DDN, não
+remova o marcador e não use uma versão antiga para tentar prosseguir.

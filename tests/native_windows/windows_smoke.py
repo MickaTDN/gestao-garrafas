@@ -613,6 +613,10 @@ def main(directory):
 
     fresh_destination(root, directory, portable_request)
     log("::notice::Native smoke: portable restore into a clean root with fresh services: PASS")
+    from tests.native_windows.quarantine_probe import probe as quarantine_probe
+
+    quarantine_probe(root, program, directory)
+    log("::notice::Verified synthetic quarantine and independent DDN fixture: PASS")
     log(SMOKE_SUCCESS)
 
 
