@@ -115,8 +115,9 @@ Prepare um JSON com caminhos absolutos e reais e os **nomes de serviço**
 inventário confirmado no Clevo. `runtime` deve abranger o executável dos
 titulares das quatro portas se estes não estiverem em `program` (por
 exemplo o runtime de contentores). Caso as categorias estejam distribuídas
-por vários volumes fora dos caminhos declarados ou não consiga confirmar
-o inventário, solicite revisão da informática antes de avançar.
+por várias pastas, cada campo de `paths` aceita uma lista de caminhos.
+Se não conseguir confirmar o inventário, solicite revisão da informática
+antes de avançar.
 
 ```json
 {
@@ -135,7 +136,10 @@ Abra o novo EXE com a opção `/QuarentenaSintetica` (sem `/S`) e aceite o
 UAC. No assistente selecione o JSON, confira manifesto, identidade e
 destinos e digite a identidade completa para confirmar. A pré-visualização
 não altera o programa, ProgramData, registos ou serviços. A operação compara
-conteúdo e DACLs da cópia e dos originais e verifica os titulares das portas
+conteúdo e DACLs da cópia e dos originais. Guarda os descritores originais no
+inventário e restringe todos os objetos arquivados a administradores e SYSTEM,
+porque o Windows reutiliza os SIDs dos serviços GVA na instalação nova.
+Também verifica os titulares das portas
 55433, 8100, 8447 e 8480 e os serviços declarados. Não lê bases, chaves,
 certificados ou backups do DDN. Mantém o caminho de programa GVA registado
 para o novo instalador e remove apenas as seis matrículas GVA verificadas.

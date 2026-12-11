@@ -108,6 +108,13 @@ def probe(root, program, directory):
                 control / "data-copy/secrets/backup-vault.dpapi"
             )
             assert digest(key) == key_hash
+            descriptors = json.loads((control / "inventory.json").read_text())
+            role_file = "secrets/owner.json"
+            original_acl = descriptors["data"][role_file]["acl"]
+            for tree in ("data-copy", "data-original"):
+                sealed_acl = q.security(control / tree / role_file)
+                q.admit_acl(sealed_acl, "BA", private=True)
+                assert sealed_acl != original_acl
             assert (
                 not root.exists()
                 and not program.exists()
@@ -137,7 +144,7 @@ def probe(root, program, directory):
             health_http(root)
             assert read_state(root)["instance"] != original["instance"]
             assert all(digest(file) == expected for file, expected in protected.items())
-            assert q.ddn_observation(spec["ddn"], (root, program, control)) == summary["ddn"]
+            assert q.ddn_observation(spec["ddn"], (control,)) == summary["ddn"]
     finally:
         native(["sc.exe", "delete", service])
     # Release the CI fixture for the existing, uninterrupted regression suite

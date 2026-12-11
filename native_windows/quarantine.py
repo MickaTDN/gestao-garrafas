@@ -240,14 +240,22 @@ def ddn_observation(spec, targets):
 $ErrorActionPreference='Stop'
 [Console]::InputEncoding=[Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
-$names=ConvertFrom-Json ([Console]::In.ReadToEnd())
+$spec=ConvertFrom-Json ([Console]::In.ReadToEnd())
+$names=$spec.services
 $ports=55433,8100,8447,8480
 $listeners=@(Get-NetTCPConnection -State Listen | Where-Object LocalPort -In $ports)
 $procs=@($listeners.OwningProcess | Sort-Object -Unique | ForEach-Object {
   Get-Process -Id $_ | Select-Object Id,Path,@{n='Started';e={$_.StartTime.ToUniversalTime().Ticks}}
 })
 $services=@(Get-CimInstance Win32_Service | Where-Object Name -In $names | Select-Object Name,State,ProcessId,StartMode,PathName,StartName)
-@{listeners=@($listeners | Select-Object LocalAddress,LocalPort,OwningProcess | Sort-Object LocalPort,LocalAddress,OwningProcess); processes=$procs; services=@($services | Sort-Object Name)} | ConvertTo-Json -Depth 5 -Compress
+$activeUnderTarget=$false
+foreach ($process in Get-CimInstance Win32_Process) {
+  if (!$process.ExecutablePath) { continue }
+  foreach ($target in $spec.targets) {
+    if ($process.ExecutablePath.StartsWith($target + '\', [StringComparison]::OrdinalIgnoreCase)) { $activeUnderTarget=$true }
+  }
+}
+@{listeners=@($listeners | Select-Object LocalAddress,LocalPort,OwningProcess | Sort-Object LocalPort,LocalAddress,OwningProcess); processes=$procs; services=@($services | Sort-Object Name); activeUnderTarget=$activeUnderTarget} | ConvertTo-Json -Depth 5 -Compress
 """
     result = subprocess.run(
         [
@@ -257,7 +265,7 @@ $services=@(Get-CimInstance Win32_Service | Where-Object Name -In $names | Selec
             "-Command",
             script,
         ],
-        input=json.dumps(services),
+        input=json.dumps({"services": services, "targets": [str(path) for path in targets]}),
         capture_output=True,
         encoding="utf-8",
         timeout=60,
@@ -265,6 +273,8 @@ $services=@(Get-CimInstance Win32_Service | Where-Object Name -In $names | Selec
     if result.returncode:
         raise UnsafeOperation("Não foi possível observar os processos, serviços e portas do DDN.")
     snapshot = json.loads(result.stdout)
+    if snapshot["activeUnderTarget"]:
+        raise UnsafeOperation("Ainda existe um processo em execução a partir de uma pasta GVA a preservar.")
     if {row["LocalPort"] for row in snapshot["listeners"]} != set(DDN_PORTS) or {
         row["Name"].casefold() for row in snapshot["services"]
     } != {name.casefold() for name in services}:
@@ -452,6 +462,31 @@ def verified_copy(source, target, expected):
         raise UnsafeOperation("A cópia difere da origem em conteúdo ou ACL. Quarentena bloqueada.")
 
 
+def seal_archived_tree(tree, expected):
+    # Windows reuses the virtual service SIDs when a service name is registered
+    # again. A private parent alone does not stop traverse-bypass. Keep the
+    # original security descriptors in inventory.json, and seal each archived
+    # object against the new service identities before allowing a fresh install.
+    if inventory(tree) != expected:
+        raise UnsafeOperation("A árvore mudou antes de aplicar o isolamento da quarentena.")
+    for options in (("/reset",), ("/setowner", "*S-1-5-32-544")):
+        result = subprocess.run(
+            [system_tool("icacls.exe"), str(tree), *options, "/T", "/Q"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=900,
+        )
+        if result.returncode:
+            raise UnsafeOperation("Não foi possível restringir o acesso a toda a árvore arquivada.")
+    actual = inventory(tree)
+    if actual.keys() != expected.keys():
+        raise UnsafeOperation("A árvore arquivada mudou durante a proteção.")
+    for name, row in actual.items():
+        admit_acl(row["acl"], "BA", private=True)
+        if any(row.get(field) != expected[name].get(field) for field in ("size", "sha256")):
+            raise UnsafeOperation("Os bytes arquivados mudaram durante a proteção.")
+
+
 def preview(root, request, trust):
     summary, _, _, _ = inputs(root, request, trust)
     return {**summary, "token": fingerprint([summary, request["ddn"]])}
@@ -490,6 +525,8 @@ def execute(root, request, trust):
         write_json(control / "inventory.json", content)
         verified_copy(root, control / "data-copy", content["data"])
         verified_copy(program, control / "program-copy", content["program"])
+        seal_archived_tree(control / "data-copy", content["data"])
+        seal_archived_tree(control / "program-copy", content["program"])
         if ddn_observation(request["ddn"], (root, program, control)) != summary["ddn"]:
             raise UnsafeOperation(
                 "A observação do DDN mudou desde a pré-visualização. Nenhum serviço GVA foi removido."
@@ -520,11 +557,9 @@ def execute(root, request, trust):
             )
         durable_move(program, control / "program-original")
         durable_move(root, control / "data-original")
-        if (
-            inventory(control / "program-original") != content["program"]
-            or inventory(control / "data-original") != content["data"]
-            or ddn_observation(request["ddn"], (root, program, control)) != summary["ddn"]
-        ):
+        seal_archived_tree(control / "program-original", content["program"])
+        seal_archived_tree(control / "data-original", content["data"])
+        if ddn_observation(request["ddn"], (root, program, control)) != summary["ddn"]:
             raise UnsafeOperation(
                 "A verificação final divergiu. A instalação nova ficou bloqueada."
             )
