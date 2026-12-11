@@ -54,6 +54,7 @@ Var Arguments
 Var CIRequest
 Var ReleaseName
 Var StageRoot
+Var QuarantineMode
 Function ProgramDirectoryShow
   IfFileExists "$PLUGINSDIR\program-fixed.txt" 0 +2
   Abort
@@ -95,6 +96,13 @@ FunctionEnd
 Function .onInit
   StrCpy $CIRequest ""
 !if "${Channel}" == "synthetic"
+  ${IfNot} ${Silent}
+    ${GetParameters} $0
+    ${GetOptions} $0 "/QuarentenaSintetica" $1
+    ${IfNot} ${Errors}
+      StrCpy $QuarantineMode "1"
+    ${EndIf}
+  ${EndIf}
   ${If} ${Silent}
     ReadEnvStr $0 "GITHUB_ACTIONS"
     ${If} $0 == "true"
@@ -151,9 +159,14 @@ Function .onInit
   ${EndIf}
 FunctionEnd
 Section "Instalar ou atualizar"
-  IfFileExists "$PLUGINSDIR\fresh.txt" 0 program_install
+  ${If} $QuarantineMode == "1"
+    StrCpy $1 "--quarantine-stage"
+  ${Else}
+    IfFileExists "$PLUGINSDIR\fresh.txt" 0 program_install
+    StrCpy $1 "--fresh-stage"
+  ${EndIf}
   ClearErrors
-  ExecWait '"$PLUGINSDIR\GVA.Native.exe" --fresh-stage "$PLUGINSDIR"' $Result
+  ExecWait '"$PLUGINSDIR\GVA.Native.exe" $1 "$PLUGINSDIR"' $Result
   ${If} ${Errors}
     StrCpy $Result 1
   ${EndIf}
@@ -169,7 +182,11 @@ Section "Instalar ou atualizar"
     Abort "Não foi possível preparar a pasta privada temporária."
   ${EndIf}
   SetOutPath "$StageRoot\package"
-  StrCpy $Arguments '--fresh-wizard "$StageRoot" "$INSTDIR"'
+  ${If} $QuarantineMode == "1"
+    StrCpy $Arguments '--quarantine-wizard "$StageRoot"'
+  ${Else}
+    StrCpy $Arguments '--fresh-wizard "$StageRoot" "$INSTDIR"'
+  ${EndIf}
 !if "${Channel}" == "synthetic"
   ${If} $CIRequest != ""
     StrCpy $Arguments '$Arguments "$CIRequest"'
@@ -227,6 +244,10 @@ Section "Instalar ou atualizar"
     ${If} ${Errors}
       StrCpy $Result 1
     ${EndIf}
+  ${EndIf}
+  ${If} $Result == 21
+  ${AndIf} $QuarantineMode == "1"
+    Goto installer_done
   ${EndIf}
   ${If} $Result == 20
     ; Assisted recovery has reactivated the exact original package. Existing

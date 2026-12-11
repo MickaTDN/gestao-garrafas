@@ -159,6 +159,11 @@ def create_cluster(root):
 def initial(root, release, manifest, request, trust_path):
     administrator()
     root, release = Path(root), Path(release)
+    if manifest["channel"] == "synthetic":
+        from .quarantine import quarantine_pending
+
+        if quarantine_pending(root):
+            raise UnsafeOperation("Quarentena incompleta. Preserve o registo e contacte a informática.")
     if (root.with_name(root.name + "-RecoveryControl") / "pending.json").exists():
         raise UnsafeOperation("Há uma recuperação interrompida. Preserve os dados e contacte a informática.")
     refuse_reparse(root)
