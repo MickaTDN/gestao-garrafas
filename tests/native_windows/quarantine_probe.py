@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import socket
+import subprocess
 import sys
 from contextlib import ExitStack
 from pathlib import Path
@@ -13,20 +14,26 @@ from native_windows import quarantine as q
 from native_windows.install import health_http, initial, run_provision
 from native_windows.package import UnsafeOperation, digest, verify
 from native_windows.runtime import read_state
-from native_windows.windows import SERVICES, exists, native, protect, uninstall
+from native_windows.windows import SERVICES, exists, native, protect
 from tests.native_windows.windows_smoke import run
 
 
 def probe(root, program, directory):
+    import winreg
+
     if (
         sys.platform != "win32"
         or os.environ.get("GITHUB_ACTIONS") != "true"
         or root.name != "GestaoVertenteAveludada-Teste"
     ):
         raise RuntimeError("Disposable Windows CI only")
-    uninstall()
-    root.rename(root.with_name(root.name + "-PreviousSmoke"))
-    program.rename(program.with_name(program.name + " - Previous Smoke"))
+    registry_path = r"Software\GestaoVertenteAveludada\Program-synthetic"
+    if root.exists() or program.exists() or q.control_path(root).exists():
+        raise RuntimeError("The quarantine CI probe requires clean fixture paths")
+    with winreg.CreateKeyEx(
+        winreg.HKEY_LOCAL_MACHINE, registry_path, access=winreg.KEY_WRITE | winreg.KEY_WOW64_64KEY
+    ) as key:
+        winreg.SetValueEx(key, "Path", 0, winreg.REG_SZ, str(program))
     package = program / "releases/1.0.0"
     package.parent.mkdir(parents=True)
     for folder in (program, package.parent):
@@ -36,8 +43,8 @@ def probe(root, program, directory):
     shutil.copytree(directory / "package-1.0.0", package)
     trust = directory / "policy.json"
     request = {
-        "username": "synthetic-quarantine-admin",
-        "password": "Fictional-test-quarantine!178209",
+        "username": "synthetic-ci-admin",
+        "password": "Synthetic-only-validation-390127!",
         "synthetic": True,
         "recovery_key": str(directory / "quarantine-old.pem"),
         "recovery_password": "fictional-old-recovery-phrase",
@@ -52,7 +59,8 @@ def probe(root, program, directory):
         try:
             initial(root, package / "payload", verify(package, trust), request, trust)
         except UnsafeOperation as error:
-            assert "account-provisioning" in str(error)
+            if "account-provisioning" not in str(error):
+                raise
         else:
             raise AssertionError("Expected the fixture installation to fail")
     original = read_state(root)
@@ -132,3 +140,27 @@ def probe(root, program, directory):
             assert q.ddn_observation(spec["ddn"], (root, program, control)) == summary["ddn"]
     finally:
         native(["sc.exe", "delete", service])
+    # Release the CI fixture for the existing, uninterrupted regression suite
+    # via the actual uninstaller. Keep the fixture trees for diagnostics.
+    uninstaller = program / "Uninstall.exe"
+    subprocess.run(
+        f'"{uninstaller}" /S _?={program}',
+        executable=uninstaller,
+        cwd=directory,
+        timeout=480,
+        check=True,
+    )
+    root.rename(root.with_name(root.name + "-QuarantineSmokeComplete"))
+    if program.exists():
+        program.rename(program.with_name(program.name + " - Quarantine Smoke Complete"))
+    winreg.DeleteKeyEx(winreg.HKEY_LOCAL_MACHINE, registry_path, access=winreg.KEY_WOW64_64KEY)
+
+
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+    probe(
+        Path(os.environ["ProgramData"]) / "GestaoVertenteAveludada-Teste",
+        Path(os.environ["ProgramFiles"]) / "GVA Homologacao CI",
+        Path(sys.argv[1]),
+    )
+    print("Verified synthetic quarantine and independent DDN fixture: PASS", flush=True)

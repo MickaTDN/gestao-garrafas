@@ -75,6 +75,9 @@ jobs:
             if ($compilerExit -ne 0) { Write-Host ('::error::NSIS: '+($compilerOutput -join ' ')); throw 'Installer build failed' }
           }
           Get-ChildItem "$root\artifacts\*.exe" | ForEach-Object { (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()+'  '+$_.Name } | Set-Content -Encoding ascii "$root\artifacts\SHA256SUMS.txt"
+      - name: Verified quarantine with real NTFS, SCM and independent DDN fixture
+        shell: pwsh
+        run: uv run python -m tests.native_windows.quarantine_probe "$env:RUNNER_TEMP\gva-native"
       - name: Actual synthetic EXE installation, services, update, recovery and uninstall
         shell: pwsh
         run: uv run python tests/native_windows/windows_smoke.py "$env:RUNNER_TEMP\gva-native"

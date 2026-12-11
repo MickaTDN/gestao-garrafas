@@ -99,15 +99,15 @@ def security(path):
         ctypes.windll.kernel32.LocalFree(sddl)
 
 
-def check_acl(path, *, private=False):
-    descriptor = security(path)
+def operator_sid():
+    who = native([system_tool("whoami.exe"), "/user", "/fo", "csv", "/nh"])
+    return next(csv.reader(who.stdout.splitlines()))[1]
+
+
+def admit_acl(descriptor, operator, *, private=False, service_writers=()):
     owner = descriptor.split("G:", 1)[0].split("D:", 1)[0].removeprefix("O:")
-    if owner not in {"BA", "SY"}:
-        who = native([system_tool("whoami.exe"), "/user", "/fo", "csv", "/nh"])
-        if owner != next(csv.reader(who.stdout.splitlines()))[1]:
-            raise UnsafeOperation(
-                "O proprietário NTFS não corresponde ao administrador que criou o alvo."
-            )
+    if owner not in {"BA", "SY", "LA", operator, *service_writers}:
+        raise UnsafeOperation("Proprietário NTFS não reconhecido na instalação GVA.")
     # Anchor names and authority must be controlled by administrators/SYSTEM.
     # Check every relevant directory before reading or moving its contents.
     dacl = descriptor.split("D:", 1)[1]
@@ -125,10 +125,38 @@ def check_acl(path, *, private=False):
                 not in {"FR", "FX", "GR", "GX", "RC", "LC", "LO", "RP", "CC", "SW"}
                 for i in range(0, len(rights), 2)
             )
-        if private or writes:
+        if private or (writes and sid not in service_writers):
             raise UnsafeOperation(
                 "A pasta ou marcador não está protegido contra alterações externas."
             )
+
+
+def check_acl(path, *, private=False):
+    admit_acl(security(path), operator_sid(), private=private)
+
+
+def admit_trees(content):
+    """Permit service writes only in the same subtrees used by prepare_acl."""
+    operator = operator_sid()
+    sids = {}
+    for kind, name in SERVICES.items():
+        lines = native([system_tool("sc.exe"), "showsid", name]).stdout
+        matches = set(re.findall(r"S-1-5-80-(?:\d+-){4}\d+", lines))
+        if len(matches) != 1:
+            raise UnsafeOperation(
+                "Não foi possível autenticar a identidade virtual de um serviço GVA."
+            )
+        sids[kind] = matches.pop()
+    scopes = {"cluster": ("postgres",), "backups": ("backup",), "runtime/web": ("web", "wifi")}
+    scopes.update({f"runtime/{role}": (role,) for role in SERVICES if role != "web"})
+    for tree, entries in content.items():
+        for path, row in entries.items():
+            writers = set()
+            if tree == "data":
+                for prefix, roles in scopes.items():
+                    if path == prefix or path.startswith(prefix + "/"):
+                        writers.update(sids[role] for role in roles)
+            admit_acl(row["acl"], operator, service_writers=writers)
 
 
 class StreamData(ctypes.Structure):
@@ -195,8 +223,16 @@ def ddn_observation(spec, targets):
         for s in services
     ):
         raise UnsafeOperation("O inventário contém um nome de serviço inválido ou GVA.")
-    protected = {name: local_directory(path) for name, path in paths.items()}
-    if any(overlap(path, target) for path in protected.values() for target in targets):
+    protected = {
+        name: [local_directory(path) for path in (value if isinstance(value, list) else [value])]
+        for name, value in paths.items()
+    }
+    if any(not roots for roots in protected.values()) or any(
+        overlap(path, target)
+        for roots in protected.values()
+        for path in roots
+        for target in targets
+    ):
         raise UnsafeOperation("Foi detetada sobreposição com um caminho declarado do DDN.")
     # Fixed local queries only. Do not query DDN databases, file contents or
     # command lines. Preserve both PID and creation time across the operation.
@@ -238,7 +274,9 @@ $services=@(Get-CimInstance Win32_Service | Where-Object Name -In $names | Selec
             not row["Path"]
             or not row["Started"]
             or not any(
-                Path(row["Path"]).is_relative_to(protected[name]) for name in ("runtime", "program")
+                Path(row["Path"]).is_relative_to(path)
+                for name in ("runtime", "program")
+                for path in protected[name]
             )
         ):
             raise UnsafeOperation(
@@ -321,6 +359,7 @@ def inputs(root, request, trust):
     ddn = ddn_observation(request["ddn"], (root, program, control))
     # The expired phrase and external PEM are intentionally never read.
     content = {"data": inventory(root), "program": inventory(program)}
+    admit_trees(content)
     total = sum(row.get("size", 0) for tree in content.values() for row in tree.values())
     if shutil.disk_usage(root.parent).free < total + 256 * 1024**2:
         raise UnsafeOperation("Espaço insuficiente para concluir e verificar a cópia integral.")
