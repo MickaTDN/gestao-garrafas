@@ -469,15 +469,32 @@ def seal_archived_tree(tree, expected):
     # object against the new service identities before allowing a fresh install.
     if inventory(tree) != expected:
         raise UnsafeOperation("A árvore mudou antes de aplicar o isolamento da quarentena.")
-    for options in (("/reset",), ("/setowner", "*S-1-5-32-544")):
+    # Protect the root explicitly so even the original canonical data path can
+    # be sealed before it is vacated. The old installers do not know our marker.
+    descriptor = ctypes.c_void_p()
+    api = ctypes.windll.advapi32
+    if not api.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        "D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)", 1, ctypes.byref(descriptor), None
+    ):
+        raise UnsafeOperation("Não foi possível preparar a DACL de quarentena.")
+    try:
+        if not api.SetFileSecurityW(str(tree), 0x80000004, descriptor):
+            raise UnsafeOperation("Não foi possível proteger o diretório de quarentena.")
+    finally:
+        ctypes.windll.kernel32.LocalFree(descriptor)
+    for path, options in ((tree / "*", ("/reset",)), (tree, ("/setowner", "*S-1-5-32-544"))):
         result = subprocess.run(
-            [system_tool("icacls.exe"), str(tree), *options, "/T", "/Q"],
+            [system_tool("icacls.exe"), str(path), *options, "/T", "/Q"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=900,
         )
         if result.returncode:
             raise UnsafeOperation("Não foi possível restringir o acesso a toda a árvore arquivada.")
+    verify_sealed_tree(tree, expected)
+
+
+def verify_sealed_tree(tree, expected):
     actual = inventory(tree)
     if actual.keys() != expected.keys():
         raise UnsafeOperation("A árvore arquivada mudou durante a proteção.")
@@ -556,9 +573,10 @@ def execute(root, request, trust):
                 "A instalação mudou depois de verificar a cópia. Preserve o registo."
             )
         durable_move(program, control / "program-original")
-        durable_move(root, control / "data-original")
         seal_archived_tree(control / "program-original", content["program"])
-        seal_archived_tree(control / "data-original", content["data"])
+        seal_archived_tree(root, content["data"])
+        durable_move(root, control / "data-original")
+        verify_sealed_tree(control / "data-original", content["data"])
         if ddn_observation(request["ddn"], (root, program, control)) != summary["ddn"]:
             raise UnsafeOperation(
                 "A verificação final divergiu. A instalação nova ficou bloqueada."

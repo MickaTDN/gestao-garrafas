@@ -102,7 +102,7 @@ class QuarantineTests(TestCase):
             patch("native_windows.windows.protect"),
             patch.object(q, "check_acl"),
             patch.object(q, "verified_copy"),
-            patch.object(q, "seal_archived_tree"),
+            patch.object(q, "seal_archived_tree") as seal,
             patch.object(q, "ddn_observation", return_value="snapshot"),
             patch.object(q, "check_dependants"),
             patch.object(q, "disabled_services"),
@@ -115,6 +115,7 @@ class QuarantineTests(TestCase):
         ):
             with self.assertRaises(OSError):
                 q.execute(self.root, self.request, None)
+            seal.assert_any_call(self.root, self.content["data"])
         self.assertTrue(q.quarantine_pending(self.root))
         self.assertTrue(self.root.is_dir())
         self.assertTrue((self.control / "program-original").is_dir())
