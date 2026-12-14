@@ -83,7 +83,7 @@ jobs:
         run: uv run python tests/native_windows/windows_smoke.py "$env:RUNNER_TEMP\gva-native"
       - name: Record synthetic provenance after the Windows suite succeeds
         if: >-
-          success() && github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/windows-homologacao-final' || github.ref == 'refs/heads/windows10-synthetic') && github.repository == 'MickaTDN/gestao-garrafas'
+          success() && github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/windows-homologacao-final' || github.ref == 'refs/heads/windows10-synthetic' || github.ref == 'refs/heads/synthetic-quarantine') && github.repository == 'MickaTDN/gestao-garrafas'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -111,7 +111,7 @@ jobs:
           } | ConvertTo-Json -Depth 4 | Set-Content -Encoding ascii (Join-Path $artifacts 'PROVENANCE.json')
       - name: Retain the verified synthetic pair for physical homologation
         if: >-
-          success() && github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/windows-homologacao-final' || github.ref == 'refs/heads/windows10-synthetic') && github.repository == 'MickaTDN/gestao-garrafas'
+          success() && github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/windows-homologacao-final' || github.ref == 'refs/heads/windows10-synthetic' || github.ref == 'refs/heads/synthetic-quarantine') && github.repository == 'MickaTDN/gestao-garrafas'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: UNAPPROVED-SYNTHETIC-UNSIGNED-${{ github.run_id }}-${{ github.run_attempt }}
