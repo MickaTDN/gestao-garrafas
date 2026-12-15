@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Gestão de Garrafas — aplicação web e histórico auditável"
 requires-python = ">=3.12,<3.14"
 dependencies = [
-  "Django>=5.2,<5.3",
+  "Django>=5.2.20,<5.3",
   "psycopg[binary]>=3.2,<4",
   "openpyxl>=3.1.5,<3.2",
   "python-dotenv>=1.1,<2",
