@@ -62,11 +62,26 @@ class QuarantineTests(TestCase):
     def test_overlap_with_ddn_refuses_before_reading_any_live_service(self):
         spec = {"services": ["DDNTest"], "paths": {name: str(self.root) for name in q.DDN_PATHS}}
         with (
-            patch.object(q, "local_directory", side_effect=Path),
+            patch.object(q, "fixed_ntfs_volume", return_value="volume"),
+            patch.object(q, "ddn_directory", return_value=(self.root, "volume")),
+            patch.object(q, "volume_overlap", return_value=True),
             patch.object(q.subprocess, "run") as os_query,
         ):
             with self.assertRaisesRegex(UnsafeOperation, "sobreposição"):
                 q.ddn_observation(spec, (self.root / "nested",))
+        os_query.assert_not_called()
+
+    def test_ddn_unproven_path_reports_category_without_path_and_stops_before_scm(self):
+        private_path = "private-ddn-directory"
+        spec = {"services": ["DDNTest"], "paths": dict.fromkeys(q.DDN_PATHS, private_path)}
+        with (
+            patch.object(q, "fixed_ntfs_volume", return_value="volume"),
+            patch.object(q, "ddn_directory", side_effect=UnsafeOperation("Acesso negado.")),
+            patch.object(q.subprocess, "run") as os_query,
+        ):
+            with self.assertRaisesRegex(UnsafeOperation, "«backups».+Acesso negado") as error:
+                q.ddn_observation(spec, (self.root,))
+        self.assertNotIn(private_path, str(error.exception))
         os_query.assert_not_called()
 
     def test_changed_ddn_blocks_before_service_removal(self):

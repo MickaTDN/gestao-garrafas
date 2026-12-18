@@ -11,6 +11,7 @@ import stat
 import subprocess
 import time
 import uuid
+from ctypes import wintypes
 from pathlib import Path
 
 from .initial_resume import authorize_previous, disabled_services
@@ -21,6 +22,22 @@ from .windows import DDN_PORTS, SERVICES, assert_service_ownership, free_port, n
 
 DDN_PATHS = {"program", "data", "certificates", "backups", "runtime"}
 FAILED = {"phase": "account-provisioning", "failed": True, "version": "1.0.0"}
+
+
+class _FindData(ctypes.Structure):
+    """WIN32_FIND_DATAW."""
+
+    _fields_ = [
+        ("attributes", wintypes.DWORD),
+        ("created", wintypes.FILETIME),
+        ("accessed", wintypes.FILETIME),
+        ("written", wintypes.FILETIME),
+        ("size_high", wintypes.DWORD),
+        ("size_low", wintypes.DWORD),
+        ("reserved", wintypes.DWORD * 2),
+        ("name", wintypes.WCHAR * 260),
+        ("alternate_name", wintypes.WCHAR * 14),
+    ]
 
 
 def control_path(root):
@@ -45,6 +62,25 @@ def overlap(left, right):
     return left.is_relative_to(right) or right.is_relative_to(left)
 
 
+def fixed_ntfs_volume(path):
+    if not re.fullmatch(r"[A-Za-z]:\\", path.anchor):
+        raise UnsafeOperation("A quarentena exige caminhos locais numa unidade fixa NTFS.")
+    kernel = ctypes.windll.kernel32
+    filesystem = ctypes.create_unicode_buffer(32)
+    device = ctypes.create_unicode_buffer(1024)
+    if (
+        kernel.GetDriveTypeW(path.anchor) != 3
+        or not kernel.QueryDosDeviceW(path.drive, device, len(device))
+        or not re.fullmatch(r"\\device\\harddiskvolume[0-9]+", device.value.casefold())
+        or not kernel.GetVolumeInformationW(
+            path.anchor, None, 0, None, None, None, filesystem, len(filesystem)
+        )
+        or filesystem.value != "NTFS"
+    ):
+        raise UnsafeOperation("A quarentena exige caminhos locais numa unidade fixa NTFS.")
+    return device.value.casefold()
+
+
 def local_directory(value):
     path = Path(value)
     refuse_reparse(path)
@@ -57,22 +93,64 @@ def local_directory(value):
         raise UnsafeOperation(
             "Confirme caminhos absolutos e locais, sem aliases ou redirecionamentos."
         )
-    if not re.fullmatch(r"[A-Za-z]:\\", path.anchor):
-        raise UnsafeOperation("A quarentena exige caminhos locais numa unidade fixa NTFS.")
-    kernel = ctypes.windll.kernel32
-    filesystem = ctypes.create_unicode_buffer(32)
-    device = ctypes.create_unicode_buffer(1024)
-    if (
-        kernel.GetDriveTypeW(path.anchor) != 3
-        or not kernel.QueryDosDeviceW(path.drive, device, len(device))
-        or not device.value.casefold().startswith("\\device\\harddiskvolume")
-        or not kernel.GetVolumeInformationW(
-            path.anchor, None, 0, None, None, None, filesystem, len(filesystem)
-        )
-        or filesystem.value != "NTFS"
-    ):
-        raise UnsafeOperation("A quarentena exige caminhos locais numa unidade fixa NTFS.")
+    fixed_ntfs_volume(path)
     return path
+
+
+def ddn_directory(value):
+    """Prove each long-name entry from its parent without opening the DDN directory."""
+    if not isinstance(value, str):
+        raise UnsafeOperation("Indique uma pasta local com caminho absoluto.")
+    raw = value.replace("/", "\\").rstrip("\\")
+    parts = raw.split("\\")[1:]
+    if not parts or any(
+        not part or part.endswith((".", " ")) or re.search(r'[<>:"|?*\x00-\x1f]', part)
+        for part in parts
+    ):
+        raise UnsafeOperation("Indique uma pasta local sem componentes ambíguos.")
+    path = Path(raw)
+    volume = fixed_ntfs_volume(path)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    find = kernel.FindFirstFileW
+    find.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(_FindData)]
+    find.restype = wintypes.HANDLE
+    kernel.FindClose.argtypes = [wintypes.HANDLE]
+    current = Path(path.anchor)
+    for part in parts:
+        entry = _FindData()
+        handle = find("\\\\?\\" + str(current / part), ctypes.byref(entry))
+        if handle == ctypes.c_void_p(-1).value:
+            code = ctypes.get_last_error()
+            if code == 5:
+                raise UnsafeOperation("Acesso negado à consulta da entrada na pasta superior.")
+            if code in {2, 3}:
+                raise UnsafeOperation("A entrada não existe na pasta superior.")
+            raise UnsafeOperation(f"Falhou a consulta da entrada na pasta superior (Win32 {code}).")
+        kernel.FindClose(handle)
+        # The search can match an NTFS 8.3 alias. Compare against the long name
+        # before using this component, and never descend through a reparse point.
+        if kernel.CompareStringOrdinal(part, -1, entry.name, -1, True) != 2:
+            raise UnsafeOperation("A entrada usa um alias em vez do nome longo NTFS.")
+        # FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_DIRECTORY
+        if entry.attributes & 0x400 or not (entry.attributes & 0x10):
+            raise UnsafeOperation("A entrada não é uma pasta direta ou usa um ponto de reanálise.")
+        current /= entry.name
+    return current, volume
+
+
+def volume_overlap(left, right):
+    path, volume = left
+    target, target_volume = right
+    if volume != target_volume:
+        return False
+    depth = min(len(path.parts), len(target.parts))
+    # Compare without the drive letter, since two letters can name one volume.
+    prefix = "\\".join(path.parts[1:depth])
+    target_prefix = "\\".join(target.parts[1:depth])
+    order = ctypes.windll.kernel32.CompareStringOrdinal(prefix, -1, target_prefix, -1, True)
+    if not order:
+        raise UnsafeOperation("Não foi possível comparar os caminhos DDN e GVA.")
+    return order == 2  # CSTR_EQUAL
 
 
 def security(path):
@@ -223,17 +301,22 @@ def ddn_observation(spec, targets):
         for s in services
     ):
         raise UnsafeOperation("O inventário contém um nome de serviço inválido ou GVA.")
-    protected = {
-        name: [local_directory(path) for path in (value if isinstance(value, list) else [value])]
-        for name, value in paths.items()
-    }
-    if any(not roots for roots in protected.values()) or any(
-        overlap(path, target)
-        for roots in protected.values()
-        for path in roots
-        for target in targets
-    ):
-        raise UnsafeOperation("Foi detetada sobreposição com um caminho declarado do DDN.")
+    protected = {}
+    target_volumes = [(target, fixed_ntfs_volume(target)) for target in targets]
+    for name in sorted(DDN_PATHS):
+        value = paths[name]
+        declared = value if isinstance(value, list) else [value]
+        if not declared:
+            raise UnsafeOperation(f"Indique pelo menos uma pasta DDN na categoria «{name}».")
+        protected[name] = []
+        for entry in declared:
+            try:
+                path, volume = ddn_directory(entry)
+            except UnsafeOperation as error:
+                raise UnsafeOperation(f"Caminho DDN «{name}» por comprovar. {error}") from None
+            if any(volume_overlap((path, volume), target) for target in target_volumes):
+                raise UnsafeOperation(f"Foi detetada sobreposição com um caminho DDN «{name}».")
+            protected[name].append((path, volume))
     # Fixed local queries only. Do not query DDN databases, file contents or
     # command lines. Preserve both PID and creation time across the operation.
     script = r"""
@@ -286,7 +369,7 @@ foreach ($process in Get-CimInstance Win32_Process) {
             or not any(
                 Path(row["Path"]).is_relative_to(path)
                 for name in ("runtime", "program")
-                for path in protected[name]
+                for path, _ in protected[name]
             )
         ):
             raise UnsafeOperation(
@@ -298,7 +381,10 @@ foreach ($process in Get-CimInstance Win32_Process) {
         for target in targets
     ):
         raise UnsafeOperation("Um serviço declarado do DDN referencia o alvo GVA.")
-    return fingerprint(snapshot)
+    declared_paths = {
+        name: [(str(path), volume) for path, volume in roots] for name, roots in protected.items()
+    }
+    return fingerprint([snapshot, declared_paths])
 
 
 def inputs(root, request, trust):

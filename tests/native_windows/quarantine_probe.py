@@ -82,14 +82,56 @@ def probe(root, program, directory):
         ["sc.exe", "create", service, "binPath=", str(sys._base_executable), "start=", "disabled"]
     )
     spec = {"ddn": {"paths": paths, "services": [service]}}
+    backups = Path(paths["backups"])
+    backup_acl = q.security(backups)
+    operator = "*" + q.operator_sid()
     try:
         with ExitStack() as stack:
+            junction = ddn_root.with_name("DDN-directory-alias")
+            native([q.system_tool("cmd.exe"), "/d", "/c", "mklink", "/J", junction, ddn_root])
+            stack.callback(junction.rmdir)
+            native(["icacls.exe", backups, "/deny", f"{operator}:(OI)(CI)(RD,RA)"])
+            stack.callback(native, ["icacls.exe", backups, "/remove:d", operator])
+            restricted_acl = q.security(backups)
+            assert restricted_acl != backup_acl
+            try:
+                os.listdir(backups)
+            except PermissionError:
+                pass
+            else:
+                raise AssertionError("The fixture must deny listing protected backups")
+            for candidate, expected in (
+                (junction / backups.name, "ponto de reanálise"),
+                (backups / "undisclosed", "Acesso negado"),
+            ):
+                bad_spec = {**spec["ddn"], "paths": {**paths, "backups": str(candidate)}}
+                try:
+                    q.ddn_observation(bad_spec, (root, program))
+                except UnsafeOperation as error:
+                    assert expected in str(error) and "«backups»" in str(error)
+                    assert str(candidate) not in str(error)
+                else:
+                    raise AssertionError("An unproven DDN path was accepted")
+            try:
+                q.ddn_observation(spec["ddn"], (ddn_root,))
+            except UnsafeOperation as error:
+                assert "sobreposição" in str(error)
+            else:
+                raise AssertionError("The protected DDN path overlaps a quarantine target")
             for port in q.DDN_PORTS:
                 listener = stack.enter_context(socket.socket())
                 listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
                 listener.bind(("127.0.0.1", port))
                 listener.listen()
-            summary = q.preview(root, spec, trust)
+            resolve = Path.resolve
+
+            def refuse_backup_resolution(path, *args, **kwargs):
+                if path == backups:
+                    raise AssertionError("The DDN backup path must use directory-entry metadata")
+                return resolve(path, *args, **kwargs)
+
+            with patch.object(Path, "resolve", refuse_backup_resolution):
+                summary = q.preview(root, spec, trust)
             assert not q.control_path(root).exists()
             assert all(exists(name) for name in SERVICES.values())
             with patch(
@@ -121,7 +163,7 @@ def probe(root, program, directory):
                 and not any(exists(name) for name in SERVICES.values())
             )
             assert q.ddn_observation(spec["ddn"], (root, program, control)) == summary["ddn"]
-            assert all(digest(file) == expected for file, expected in protected.items())
+            assert q.security(backups) == restricted_acl
             fresh = directory / "quarantine-new-request.json"
             fresh.write_text(
                 json.dumps(
@@ -143,8 +185,10 @@ def probe(root, program, directory):
             )
             health_http(root)
             assert read_state(root)["instance"] != original["instance"]
-            assert all(digest(file) == expected for file, expected in protected.items())
+            assert q.security(backups) == restricted_acl
             assert q.ddn_observation(spec["ddn"], (control,)) == summary["ddn"]
+        assert q.security(backups) == backup_acl
+        assert all(digest(file) == expected for file, expected in protected.items())
     finally:
         native(["sc.exe", "delete", service])
     # Release the CI fixture for the existing, uninterrupted regression suite
