@@ -17,6 +17,7 @@ SERVICES = {
     "receiver": "GVASheetReceiver",
     "wifi": "GVAManagementWifi",
 }
+DDN_PORTS = (55433, 8100, 8447, 8480)
 
 
 def native(args, **kwargs):
@@ -69,7 +70,7 @@ def protect(path, grants=()):
 
 
 def free_port(port):
-    if port in (55433, 8100, 8447):
+    if port in DDN_PORTS:
         raise UnsafeOperation("Porta reservada ao DDN WMS; atribua outra porta à GVA.")
     with socket.socket() as sock:
         if os.name == "nt":

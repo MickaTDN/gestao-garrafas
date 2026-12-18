@@ -75,12 +75,15 @@ jobs:
             if ($compilerExit -ne 0) { Write-Host ('::error::NSIS: '+($compilerOutput -join ' ')); throw 'Installer build failed' }
           }
           Get-ChildItem "$root\artifacts\*.exe" | ForEach-Object { (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()+'  '+$_.Name } | Set-Content -Encoding ascii "$root\artifacts\SHA256SUMS.txt"
+      - name: Verified quarantine with real NTFS, SCM and independent DDN fixture
+        shell: pwsh
+        run: uv run python -m tests.native_windows.quarantine_probe "$env:RUNNER_TEMP\gva-native"
       - name: Actual synthetic EXE installation, services, update, recovery and uninstall
         shell: pwsh
         run: uv run python tests/native_windows/windows_smoke.py "$env:RUNNER_TEMP\gva-native"
       - name: Record synthetic provenance after the Windows suite succeeds
         if: >-
-          success() && github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/windows-homologacao-final' || github.ref == 'refs/heads/windows10-synthetic') && github.repository == 'MickaTDN/gestao-garrafas'
+          success() && github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/windows-homologacao-final' || github.ref == 'refs/heads/windows10-synthetic' || github.ref == 'refs/heads/synthetic-quarantine') && github.repository == 'MickaTDN/gestao-garrafas'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -108,7 +111,7 @@ jobs:
           } | ConvertTo-Json -Depth 4 | Set-Content -Encoding ascii (Join-Path $artifacts 'PROVENANCE.json')
       - name: Retain the verified synthetic pair for physical homologation
         if: >-
-          success() && github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/windows-homologacao-final' || github.ref == 'refs/heads/windows10-synthetic') && github.repository == 'MickaTDN/gestao-garrafas'
+          success() && github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/windows-homologacao-final' || github.ref == 'refs/heads/windows10-synthetic' || github.ref == 'refs/heads/synthetic-quarantine') && github.repository == 'MickaTDN/gestao-garrafas'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: UNAPPROVED-SYNTHETIC-UNSIGNED-${{ github.run_id }}-${{ github.run_attempt }}

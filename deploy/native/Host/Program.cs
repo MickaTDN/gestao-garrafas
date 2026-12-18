@@ -40,13 +40,20 @@ static class Program
             }
             if (args.Length == 3 && args[0] == "--preflight") { Preflight(args[1], args[2]); return 0; }
             if (args.Length == 3 && args[0] == "--program-target") { SelectProgramTarget(args[1], args[2]); return 0; }
-            if (args.Length == 2 && args[0] == "--fresh-stage") {
-                if (Installed || Interrupted) throw new InstallerError(12);
+            if (args.Length == 2 && args[0] is "--fresh-stage" or "--quarantine-stage") {
+                if (args[0] == "--quarantine-stage" ? Channel != "synthetic" || !CanResumeInitial : Installed || Interrupted) throw new InstallerError(12);
                 string stage = Path.Combine(Path.GetDirectoryName(Root)!, "GVA-Stage-" + Guid.NewGuid().ToString("N"));
                 SyntheticDemo.RefuseReparse(stage);
                 ProgramTarget.Create(stage, administratorsOnly: true);
                 File.WriteAllText(Path.Combine(args[1], "stage-path.txt"), stage);
                 return 0;
+            }
+            if (args.Length == 2 && args[0] == "--quarantine-wizard") {
+                if (Channel != "synthetic" || !CanResumeInitial) throw new InstallerError(12);
+                ValidateFreshStage(args[1]);
+                string program = ProgramTarget.Installed(State, Channel);
+                ProgramTarget.Validate(program, Root, Channel, existing: true);
+                return QuarantineWizard.Show(Path.Combine(args[1], "package"));
             }
             if (args.Length == 2 && args[0] == "--discard-fresh-stage") {
                 ValidateFreshStage(args[1]);
@@ -89,7 +96,7 @@ static class Program
         }
         catch (Exception error)
         {
-            if (args.Length > 0 && args[0] is "--preflight" or "--program-target" or "--uninstall" or "--fresh-stage" or "--discard-fresh-stage")
+            if (args.Length > 0 && args[0] is "--preflight" or "--program-target" or "--uninstall" or "--fresh-stage" or "--quarantine-stage" or "--discard-fresh-stage")
             {
                 WriteCiFailure(error);
                 return InstallerExitCode(error);
@@ -145,6 +152,8 @@ static class Program
 
     static void Preflight(string manifestPath, string installer)
     {
+        if (Channel == "synthetic" && (File.Exists(Path.Combine(Root + "-QuarantineControl", "pending.json")) ||
+            File.Exists(Path.Combine(Root + "-QuarantineControl", "pending.json.new")))) throw new InstallerError(12);
         bool initialResume = CanResumeInitial;
         var anchor = !initialResume && File.Exists(Path.Combine(Root, "package-policy.json")) ? JsonDocument.Parse(File.ReadAllText(Path.Combine(Root, "package-policy.json"))).RootElement : Trust;
         if (Channel == "release") {

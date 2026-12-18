@@ -53,6 +53,8 @@ def main():
             "install",
             "validate-account",
             "resume-initial",
+            "quarantine-preview",
+            "quarantine-execute",
             "update",
             "repair",
             "service",
@@ -108,6 +110,27 @@ def main():
     from .windows import administrator
 
     administrator()
+    if args.action.startswith("quarantine-"):
+        # The installed authority is independently verified by the quarantine
+        # against the pinned legacy artifact. Authenticate this controller first.
+        from .package import verify
+        from .quarantine import execute, preview
+
+        trust = Path(args.trust)
+        manifest = verify(args.package, trust)
+        if os.environ.get("GVA_NATIVE_CHANNEL") != "synthetic" or manifest["channel"] != "synthetic" or manifest["version"] != "1.0.0" or not args.request_stdin or args.request:
+            raise UnsafeOperation("Quarentena disponível apenas no instalador sintético 1.0.0 autorizado.")
+        raw = sys.stdin.buffer.read(16385)
+        if len(raw) > 16384:
+            raise UnsafeOperation("Inventário de isolamento demasiado grande.")
+        action = preview if args.action == "quarantine-preview" else execute
+        print(json.dumps(action(root, json.loads(raw), trust)))
+        return
+    if os.environ.get("GVA_NATIVE_CHANNEL") == "synthetic":
+        from .quarantine import quarantine_pending
+
+        if quarantine_pending(root):
+            raise UnsafeOperation("Quarentena incompleta. Preserve o registo e contacte a informática.")
     if args.action in (
         "verify",
         "install",
