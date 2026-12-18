@@ -132,6 +132,7 @@ def probe(root, program, directory):
 
             with patch.object(Path, "resolve", refuse_backup_resolution):
                 summary = q.preview(root, spec, trust)
+            assert q.security(backups) == restricted_acl
             assert not q.control_path(root).exists()
             assert all(exists(name) for name in SERVICES.values())
             with patch(
@@ -185,9 +186,8 @@ def probe(root, program, directory):
             )
             health_http(root)
             assert read_state(root)["instance"] != original["instance"]
-            assert q.security(backups) == restricted_acl
             assert q.ddn_observation(spec["ddn"], (control,)) == summary["ddn"]
-        assert q.security(backups) == backup_acl
+            assert q.security(backups) == restricted_acl
         assert all(digest(file) == expected for file, expected in protected.items())
     finally:
         native(["sc.exe", "delete", service])
