@@ -3,7 +3,6 @@
 import json
 import os
 import shutil
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -171,80 +170,78 @@ def probe(directory):
 
 
 def prove_service_acl(root):
+    """Ask Windows Authz to evaluate the installed DACL for each SCM SID."""
     import ctypes
     from ctypes import wintypes as w
 
-    checks = {"postgres": set(), "web": {"app"}, "backup": {"owner"}}
-    pids = json.loads(subprocess.check_output([
-        "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-        "Get-CimInstance Win32_Service | Where-Object Name -In GVAPostgres17,GVAWeb,GVABackup | "
-        "Select-Object Name,ProcessId | ConvertTo-Json -Compress",
-    ]))
-    by_name = {row["Name"]: row["ProcessId"] for row in pids}
+    from native_windows.quarantine import security
+    from native_windows.windows import assert_service_ownership
+
+    assert_service_ownership(read_state(root)["release"])
+    authz = ctypes.WinDLL("authz", use_last_error=True)
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    api = ctypes.WinDLL("advapi32", use_last_error=True)
-    kernel.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
-    kernel.OpenProcess.restype = w.HANDLE
-    kernel.CloseHandle.argtypes = [w.HANDLE]
-    api.OpenProcessToken.argtypes = [w.HANDLE, w.DWORD, ctypes.POINTER(w.HANDLE)]
-    api.DuplicateToken.argtypes = [w.HANDLE, ctypes.c_int, ctypes.POINTER(w.HANDLE)]
-    api.ImpersonateLoggedOnUser.argtypes = [w.HANDLE]
-    # The disposable runner admin needs SeDebugPrivilege to duplicate the
-    # virtual-account tokens. The read probes run under those tokens only.
+    ptr = ctypes.c_void_p
     class Luid(ctypes.Structure):
         _fields_ = [("low", w.DWORD), ("high", w.LONG)]
 
-    class TokenPrivileges(ctypes.Structure):
-        _fields_ = [("count", w.DWORD), ("luid", Luid), ("attributes", w.DWORD)]
+    class Request(ctypes.Structure):
+        _fields_ = [
+            ("access", w.DWORD), ("principal", ptr), ("objects", ptr),
+            ("count", w.DWORD), ("args", ptr),
+        ]
 
-    privilege = Luid()
+    class Reply(ctypes.Structure):
+        _fields_ = [
+            ("count", w.DWORD), ("granted", ctypes.POINTER(w.DWORD)),
+            ("sacl", ctypes.POINTER(w.DWORD)), ("error", ctypes.POINTER(w.DWORD)),
+        ]
 
-    kernel.GetCurrentProcess.restype = w.HANDLE
-    api.LookupPrivilegeValueW.argtypes = [w.LPCWSTR, w.LPCWSTR, ctypes.POINTER(Luid)]
-    api.AdjustTokenPrivileges.argtypes = [
-        w.HANDLE, w.BOOL, ctypes.POINTER(TokenPrivileges), w.DWORD,
-        ctypes.POINTER(TokenPrivileges), ctypes.POINTER(w.DWORD),
+    authz.AuthzInitializeResourceManager.argtypes = [w.DWORD, ptr, ptr, ptr, w.LPCWSTR, ctypes.POINTER(ptr)]
+    authz.AuthzInitializeContextFromSid.argtypes = [w.DWORD, ptr, ptr, ptr, Luid, ptr, ctypes.POINTER(ptr)]
+    authz.AuthzAccessCheck.argtypes = [
+        w.DWORD, ptr, ctypes.POINTER(Request), ptr, ptr, ptr, w.DWORD, ctypes.POINTER(Reply), ptr,
     ]
-    assert api.LookupPrivilegeValueW(None, "SeDebugPrivilege", ctypes.byref(privilege))
-    enabled, previous = TokenPrivileges(1, privilege, 2), TokenPrivileges()
-    size = w.DWORD()
-    current = w.HANDLE()
-    assert api.OpenProcessToken(kernel.GetCurrentProcess(), 0x28, ctypes.byref(current))
+    authz.AuthzFreeContext.argtypes = authz.AuthzFreeResourceManager.argtypes = [ptr]
+    advapi.ConvertStringSidToSidW.argtypes = [w.LPCWSTR, ctypes.POINTER(ptr)]
+    advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        w.LPCWSTR, w.DWORD, ctypes.POINTER(ptr), ptr,
+    ]
+    kernel.LocalFree.argtypes = [ptr]
+    manager = ptr()
+    assert authz.AuthzInitializeResourceManager(1, None, None, None, None, ctypes.byref(manager))
     try:
-        ctypes.set_last_error(0)
-        assert api.AdjustTokenPrivileges(
-            current, False, ctypes.byref(enabled), ctypes.sizeof(previous),
-            ctypes.byref(previous), ctypes.byref(size),
-        ) and not ctypes.get_last_error()
-        try:
-            for service, allowed in checks.items():
-                process = kernel.OpenProcess(0x1000, False, by_name[SERVICES[service]])
-                token, impersonation = w.HANDLE(), w.HANDLE()
-                try:
-                    if not process or not api.OpenProcessToken(process, 0xA, ctypes.byref(token)):
-                        raise AssertionError(f"Cannot query synthetic {service} token (Win32 {ctypes.get_last_error()})")
-                    assert api.DuplicateToken(token, 2, ctypes.byref(impersonation))
-                    assert api.ImpersonateLoggedOnUser(impersonation)
+        for service, allowed in {"postgres": set(), "web": {"app"}, "backup": {"owner"}}.items():
+            sid, context = ptr(), ptr()
+            assert advapi.ConvertStringSidToSidW(credentials._service_sid(SERVICES[service]), ctypes.byref(sid))
+            try:
+                assert authz.AuthzInitializeContextFromSid(2, sid, manager, None, Luid(), None, ctypes.byref(context))
+                for kind in credentials.ROLES:
+                    path = credentials.path_for(root, kind)
+                    credentials._verify_acl(path, kind)
+                    descriptor = ptr()
+                    assert advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                        security(path), 1, ctypes.byref(descriptor), None,
+                    )
                     try:
-                        for kind in credentials.ROLES:
-                            try:
-                                with credentials.path_for(root, kind).open("rb") as stream:
-                                    assert stream.read(1)
-                            except PermissionError:
-                                assert kind not in allowed
-                            else:
-                                assert kind in allowed
+                        for access, admitted in ((1, kind in allowed), (2, False)):
+                            granted, error = w.DWORD(), w.DWORD()
+                            request = Request(access, None, None, 0, None)
+                            reply = Reply(1, ctypes.pointer(granted), None, ctypes.pointer(error))
+                            assert authz.AuthzAccessCheck(
+                                0, context, ctypes.byref(request), None, descriptor,
+                                None, 0, ctypes.byref(reply), None,
+                            )
+                            assert (error.value, granted.value) == ((0, access) if admitted else (5, 0))
                     finally:
-                        assert api.RevertToSelf()
-                finally:
-                    for handle in (impersonation, token, process):
-                        if handle:
-                            kernel.CloseHandle(handle)
-        finally:
-            assert api.AdjustTokenPrivileges(current, False, ctypes.byref(previous), 0, None, None)
+                        kernel.LocalFree(descriptor)
+            finally:
+                if context:
+                    authz.AuthzFreeContext(context)
+                kernel.LocalFree(sid)
     finally:
-        kernel.CloseHandle(current)
-    print("Effective SCM-token ACLs: PostgreSQL, Web and Backup separation verified", flush=True)
+        authz.AuthzFreeResourceManager(manager)
+    print("Windows Authz: installed SCM SID permissions verified for PostgreSQL, Web and Backup", flush=True)
 
 
 if __name__ == "__main__":
