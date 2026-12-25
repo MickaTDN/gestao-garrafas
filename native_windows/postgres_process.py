@@ -48,7 +48,7 @@ def reason(code, output):
     return "command"
 
 
-def command(root, release, tool, arguments, *, timeout, bootstrap=False, input_data=None):
+def command(root, release, tool, arguments, *, timeout, bootstrap=False):
     if tool not in ("initdb", "postgres", "pg_ctl"):
         raise UnsafeOperation("Comando PostgreSQL desconhecido.")
     stage = "initdb" if bootstrap else tool
@@ -65,8 +65,6 @@ def command(root, release, tool, arguments, *, timeout, bootstrap=False, input_d
             [str(Path(release) / f"postgres/bin/{tool}.exe"), *map(str, arguments)],
             cwd=Path(root) / "runtime/postgres",
             env=child_environment(root, release),
-            input=input_data,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             **output_options,
             timeout=timeout,
             check=False,

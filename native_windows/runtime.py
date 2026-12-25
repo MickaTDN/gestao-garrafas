@@ -88,7 +88,9 @@ def service(root, kind, stop_file):
 
         pg = release / "postgres/bin/pg_ctl.exe"
         if not (root / "cluster/PG_VERSION").is_file():
-            from .credentials import BOOTSTRAP, path_for, read
+            from .bootstrap_pipe import password_pipe
+            from .credentials import BOOTSTRAP, _service_sid, path_for, read
+            from .windows import SERVICES
 
             bootstrap = path_for(root, BOOTSTRAP)
             if not bootstrap.is_file() or any((root / "cluster").iterdir()):
@@ -97,24 +99,25 @@ def service(root, kind, stop_file):
                 )
             if Path(stop_file).exists():
                 raise UnsafeOperation("Arranque cancelado; preserve o cluster e o diário.")
-            command(
-                root,
-                release,
-                "initdb",
-                [
-                    "-D",
-                    str(root / "cluster"),
-                    "--username=gva_cluster",
-                    "--encoding=UTF8",
-                    "--locale-provider=builtin",
-                    "--builtin-locale=C.UTF-8",
-                    "--auth=scram-sha-256",
-                    "--pwprompt",
-                ],
-                timeout=120,
-                bootstrap=True,
-                input_data=(read(root, BOOTSTRAP) + "\n").encode("ascii") * 2,
-            )
+            with password_pipe(read(root, BOOTSTRAP), _service_sid(SERVICES["postgres"])) as endpoint:
+                command(
+                    root,
+                    release,
+                    "initdb",
+                    [
+                        "-D",
+                        str(root / "cluster"),
+                        "--username=gva_cluster",
+                        "--encoding=UTF8",
+                        "--locale-provider=builtin",
+                        "--builtin-locale=C.UTF-8",
+                        "--auth=scram-sha-256",
+                        "--pwfile",
+                        endpoint,
+                    ],
+                    timeout=120,
+                    bootstrap=True,
+                )
             (root / "cluster/postgresql.conf").write_text(
                 f"listen_addresses = '127.0.0.1'\nport = {state['db_port']}\nfsync = on\nsynchronous_commit = on\nfull_page_writes = on\npassword_encryption = 'scram-sha-256'\ntimezone = 'UTC'\n",
                 encoding="ascii",

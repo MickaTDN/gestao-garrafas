@@ -85,15 +85,17 @@ def prepare_acl(root):
     native(["icacls.exe", root, "/grant:r", "*S-1-5-32-545:(OI)(CI)RX"])
 
 
-def wait_postgres_service():
+def wait_postgres_service(root, *, timeout=120):
     from .windows import service_state
 
-    for _ in range(120):
+    for _ in range(timeout):
         status = service_state(SERVICES["postgres"])
         if status == 4:
             return
         if status in (None, 1):
-            raise UnsafeOperation("O serviço PostgreSQL parou antes de ficar disponível.")
+            from .postgres_process import startup_failure
+
+            raise UnsafeOperation("O serviço PostgreSQL parou: " + startup_failure(root))
         time.sleep(1)
     raise UnsafeOperation("O PostgreSQL não ficou pronto para manutenção.")
 
@@ -125,27 +127,21 @@ def create_cluster(root):
     try:
         native(["sc.exe", "config", SERVICES["postgres"], "start=", "demand"])
         native(["sc.exe", "start", SERVICES["postgres"]])
-        for attempt in range(60):
-            try:
-                cluster = psycopg.connect(
-                    host="127.0.0.1",
-                    port=state["db_port"],
-                    dbname="postgres",
-                    user="gva_cluster",
-                    password=cluster_password,
-                    autocommit=True,
-                    connect_timeout=2,
-                )
-                break
-            except psycopg.OperationalError:
-                if attempt == 59:
-                    raise
-                from .postgres_process import startup_failure
-                from .windows import service_state
-
-                if service_state(SERVICES["postgres"]) == 1:
-                    raise UnsafeOperation("O serviço PostgreSQL parou: " + startup_failure(root))
-                time.sleep(1)
+        wait_postgres_service(root, timeout=240)
+        try:
+            cluster = psycopg.connect(
+                host="127.0.0.1",
+                port=state["db_port"],
+                dbname="postgres",
+                user="gva_cluster",
+                password=cluster_password,
+                autocommit=True,
+                connect_timeout=5,
+            )
+        except psycopg.OperationalError:
+            raise UnsafeOperation(
+                "O PostgreSQL não aceitou a credencial temporária de inicialização."
+            ) from None
         with cluster:
             cluster.execute(
                 sql.SQL(

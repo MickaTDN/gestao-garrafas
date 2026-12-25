@@ -14,7 +14,13 @@ def main():
     if os.name != "nt" or os.getenv("GITHUB_ACTIONS") != "true":
         raise RuntimeError("Disposable Windows CI only")
     from native_windows import credentials, windows
+    from native_windows.bootstrap_pipe import password_pipe
     from native_windows.install import prepare_acl
+    from native_windows.quarantine import operator_sid
+
+    with password_pipe("fictional-pipe-credential", operator_sid()) as endpoint:
+        with open(endpoint, "rb") as stream:
+            assert stream.readline() == b"fictional-pipe-credential\n"
 
     windows.administrator()
     token = uuid.uuid4().hex[:10]

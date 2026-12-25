@@ -571,7 +571,7 @@ class UpdateActions:
         native(["sc.exe", "start", SERVICES["postgres"]])
         from .install import wait_postgres_service
 
-        wait_postgres_service()
+        wait_postgres_service(self.root)
         rotate(self.root, self.package_sha256)
 
     def disable(self):

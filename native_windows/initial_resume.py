@@ -212,7 +212,7 @@ def resume(root, release, manifest, request, trust_path):
             if pending_rotation or credentials.legacy_present(root):
                 from .credential_migration import rotate
 
-                wait_postgres_service()
+                wait_postgres_service(root)
                 rotate(root, "first-install:" + digest(release.parent / "package.json"))
                 manage(
                     root, "shell", "-c",
