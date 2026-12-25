@@ -6,7 +6,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from .package import UnsafeOperation
+from .package import UnsafeOperation, refuse_reparse
 
 
 def write_json(path, value, *, durable=False):
@@ -63,6 +63,8 @@ def update(root, manifest, actions):
     root = Path(root)
     journal = root / "maintenance.json"
     with exclusive(root):
+        refuse_reparse(journal)
+        refuse_reparse(journal.with_name(journal.name + ".new"))
         previous = json.loads((root / "installation.json").read_text())
         record = json.loads(journal.read_text()) if journal.exists() else None
         check_services = getattr(actions, "check_services", None)
@@ -71,8 +73,12 @@ def update(root, manifest, actions):
         seal = getattr(actions, "seal_credentials", None)
         resuming = record is not None
         if resuming:
+            try:
+                operation = str(uuid.UUID(record["id"]))
+            except (TypeError, ValueError, KeyError, AttributeError):
+                raise UnsafeOperation("Identificador de manutenção inválido. Preserve o diário.") from None
             if (
-                seal is None or record.get("schema") != 2 or record.get("phase") != "credentials-migrating"
+                record["id"] != operation or seal is None or record.get("schema") != 2 or record.get("phase") != "credentials-migrating"
                 or record.get("instance") != previous.get("instance")
                 or record.get("package_sha256") != previous.get("package_sha256")
                 or record.get("from") != previous["version"] or record.get("to") != manifest["version"]
@@ -80,6 +86,7 @@ def update(root, manifest, actions):
             ):
                 raise UnsafeOperation("Manutenção interrompida: use o pacote autenticado e preserve a cópia anterior.")
             actions.verify_rotation_backup(record)
+            record.pop("failed", None)
         else:
             record = {
                 "schema": 2,

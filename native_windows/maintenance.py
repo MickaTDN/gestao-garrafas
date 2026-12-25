@@ -18,7 +18,7 @@ from psycopg import sql
 from . import credentials
 from .crypto_backup import decrypt, encrypt, stream_digest, wrap_django_key
 from .encrypted_spool import EncryptedSpool
-from .package import UnsafeOperation, digest, refuse_reparse
+from .package import UnsafeOperation, digest, refuse_reparse, verify
 from .runtime import environment, manage, read_state
 from .state import exclusive, write_json
 from .windows import SERVICES, activate, configure, disable_all, native, stop_all
@@ -506,6 +506,11 @@ def restore_check(root, archive, *, legacy=False):
     return manifest
 
 
+def legacy_rotation_in_progress(root):
+    journal = root / "maintenance.json"
+    return journal.is_file() and json.loads(journal.read_text()).get("phase") == "credentials-migrating"
+
+
 class UpdateActions:
     def __init__(self, root, release, recovery_key=None, password=None):
         self.root, self.release = Path(root), Path(release)
@@ -530,6 +535,18 @@ class UpdateActions:
         if previous != self.old:
             raise UnsafeOperation("A instalação mudou durante a preparação; repita a atualização.")
         assert_service_ownership(previous["release"])
+        if self.needs_credential_migration() or legacy_rotation_in_progress(self.root):
+            release = Path(previous["release"]).parent
+            policy = self.root / "package-policy.json"
+            refuse_reparse(release)
+            refuse_reparse(policy)
+            original = verify(release, policy)
+            if (
+                digest(release / "package.json") != previous["package_sha256"]
+                or original["version"] != previous["version"]
+                or original["channel"] != previous["channel"]
+            ):
+                raise UnsafeOperation("O pacote de origem não corresponde à instalação antes da rotação.")
 
     def needs_credential_migration(self):
         return credentials.legacy_present(self.root) or os.path.lexists(
