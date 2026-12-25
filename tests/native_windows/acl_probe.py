@@ -103,7 +103,7 @@ def main():
                 "icacls.exe", secret_parent, "/grant:r",
                 f"NT SERVICE\\{windows.SERVICES[service]}:RX",
             ])
-        assert credentials.read(root, "owner")["django_key"] == "synthetic-identity-for-acl-test"
+        assert credentials.read(root, "app")["django_key"] == "synthetic-identity-for-acl-test"
         from native_windows.quarantine import (
             _effective_descriptor,
             durable_move,
