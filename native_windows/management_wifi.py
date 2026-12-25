@@ -7,7 +7,6 @@ import subprocess
 import time
 from pathlib import Path
 
-from .gateway_secrets import runtime_config
 from .package import UnsafeOperation, refuse_reparse
 from .runtime import environment, read_state
 from .state import exclusive, write_json
@@ -224,6 +223,8 @@ def control(root, request):
 
 
 def start(root, stop_file):
+    from .gateway_secrets import runtime_config
+
     root = Path(root)
     if not approved(root):
         raise UnsafeOperation("Wi-Fi desativado; exige aprovação no destino.")

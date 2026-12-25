@@ -10,7 +10,6 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .gateway_secrets import runtime_config
 from .loopback_proxy import owns_listener
 from .package import UnsafeOperation, refuse_reparse
 from .receiver_policy import origin
@@ -209,6 +208,8 @@ def control(root, request):
 
 
 def start(root, stop_file):
+    from .gateway_secrets import runtime_config
+
     root = Path(root)
     if not approved(root):
         raise UnsafeOperation("Receção Wi-Fi desativada; exige aprovação no destino.")

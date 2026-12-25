@@ -148,9 +148,11 @@ def reconcile_credentials(root, release, state):
         with _connect(root, value) as conn:
             profile = conn.execute(
                 "SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, "
-                "rolreplication, rolbypassrls FROM pg_roles WHERE rolname=current_user"
+                "rolreplication, rolbypassrls, EXISTS ("
+                "SELECT 1 FROM pg_auth_members WHERE member=pg_roles.oid"
+                ") FROM pg_roles WHERE rolname=current_user"
             ).fetchone()
-            if profile != (True, False, kind == "owner", False, False, False):
+            if profile != (True, False, kind == "owner", False, False, False, False):
                 raise UnsafeOperation("O perfil de acesso PostgreSQL diverge. Retoma bloqueada.")
     manage(root, *schema_check, release=release)
     verify_empty_database(root, state)

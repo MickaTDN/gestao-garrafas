@@ -98,6 +98,12 @@ def main():
         finally:
             windows.native(["icacls.exe", secret_parent, "/remove:g", "*S-1-5-32-545"])
         assert credentials.read(root, "app")["django_key"] == "synthetic-identity-for-acl-test"
+        for service in ("receiver", "wifi"):
+            windows.native([
+                "icacls.exe", secret_parent, "/grant:r",
+                f"NT SERVICE\\{windows.SERVICES[service]}:RX",
+            ])
+        assert credentials.read(root, "owner")["django_key"] == "synthetic-identity-for-acl-test"
         from native_windows.quarantine import (
             _effective_descriptor,
             durable_move,

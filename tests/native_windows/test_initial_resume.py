@@ -156,11 +156,11 @@ class InitialResumeTests(TestCase):
         for role in credentials.ROLES:
             credentials.path_for(self.root, role).touch()
         release = self.package / "payload"
-        profile = (True, False, True, False, False, False)
+        profile = (True, False, True, False, False, False, False)
         conn = MagicMock()
         conn.__enter__.return_value = conn
         conn.execute.return_value.fetchone.side_effect = [
-            profile, (True, False, False, False, False, False),
+            profile, (True, False, False, False, False, False, False),
         ] * 2
         roles = credentials.new_roles()
         with (

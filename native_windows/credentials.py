@@ -69,7 +69,11 @@ def verify_descriptor(descriptor, kind, *, legacy=False, directory=False):
         access = rights.casefold()
         if (
             mode != "A" or ace_flags not in ({"", "OICI", "CIOI"} if directory else {""})
-            or object_type or inherited_type or sid not in admins | readers or sid in seen
+            or object_type or inherited_type or sid not in admins | readers
+            # Reconfiguring a gateway can leave separate inherited-to-children
+            # and self-only read ACEs for its SID on the parent. Both masks are
+            # checked individually; credential files still require exact ACEs.
+            or (not directory and sid in seen)
             or (sid in admins and access not in {"fa", "0x1f01ff"})
             or (sid in readers and access not in (
                 {"fr", "fxfr", "frfx", "0x120089", "0x1200a9"} if directory else {"fr", "0x120089"}
