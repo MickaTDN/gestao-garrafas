@@ -592,6 +592,14 @@ def verify_sealed_tree(tree, expected):
             raise UnsafeOperation("Os bytes arquivados mudaram durante a proteção.")
 
 
+def _effective_descriptor(sddl):
+    # NTFS may recalculate the automatic inheritance bookkeeping flags after
+    # a SetFileSecurity call. Keep protection, owner/group and every ACE flag.
+    identity, dacl = sddl.split("D:", 1)
+    flags, opener, aces = dacl.partition("(")
+    return identity, flags.replace("AI", "").replace("AR", ""), opener + aces
+
+
 def restore_archived_tree(tree, expected):
     from .ntfs_security import restore_privilege, set_sddl
 
@@ -602,8 +610,16 @@ def restore_archived_tree(tree, expected):
         # overwrite the descriptors already restored on child objects.
         for name in sorted(expected, key=lambda value: (value.count("/"), value != ".", value)):
             set_sddl(tree / name, expected[name]["acl"])
-    if inventory(tree) != expected:
-        raise UnsafeOperation("O inventário original de segurança não foi reposto integralmente.")
+    actual = inventory(tree)
+    if actual.keys() != expected.keys():
+        raise UnsafeOperation("A árvore mudou durante a reposição das permissões.")
+    for name, row in actual.items():
+        before = expected[name]
+        if (
+            _effective_descriptor(row["acl"]) != _effective_descriptor(before["acl"])
+            or any(row.get(field) != before.get(field) for field in ("size", "sha256"))
+        ):
+            raise UnsafeOperation("As permissões ou os bytes originais não foram repostos.")
 
 
 def preview(root, request, trust):

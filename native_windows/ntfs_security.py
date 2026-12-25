@@ -52,7 +52,7 @@ def locked_object(path, *, directory=False):
         ]
 
     kernel.GetFileInformationByHandle.argtypes = [w.HANDLE, ctypes.POINTER(Information)]
-    access = 0x20000 if directory else 0x80000000
+    access = 0x20080 if directory else 0x80000000
     flags = 0x02200000 if directory else 0x00200000  # OPEN_REPARSE_POINT, optional BACKUP_SEMANTICS
     handle = kernel.CreateFileW(str(path), access, 1, None, 3, flags, None)
     if handle == PTR(-1).value:

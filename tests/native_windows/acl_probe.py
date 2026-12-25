@@ -98,7 +98,12 @@ def main():
         finally:
             windows.native(["icacls.exe", secret_parent, "/remove:g", "*S-1-5-32-545"])
         assert credentials.read(root, "app")["django_key"] == "synthetic-identity-for-acl-test"
-        from native_windows.quarantine import durable_move, inventory, restore_archived_tree
+        from native_windows.quarantine import (
+            _effective_descriptor,
+            durable_move,
+            inventory,
+            restore_archived_tree,
+        )
         from native_windows.recovery_wizard import archive_installation
 
         sample = root / "rollback-source"
@@ -109,8 +114,20 @@ def main():
         expected = inventory(sample)
         assert archive_installation(sample, archived, root, token, "preserved") == expected
         durable_move(archived, sample)
-        restore_archived_tree(sample, expected)
-        assert inventory(sample) == expected
+        try:
+            restore_archived_tree(sample, expected)
+        except UnsafeOperation:
+            received = inventory(sample)
+            for name in sorted(expected.keys() & received.keys()):
+                # Fixed names and synthetic ACLs only, never inspect file contents here.
+                if received[name]["acl"] != expected[name]["acl"]:
+                    print("Restored synthetic descriptor:", name, expected[name]["acl"], received[name]["acl"], flush=True)
+            raise
+        restored = inventory(sample)
+        assert restored.keys() == expected.keys()
+        for name, row in restored.items():
+            assert _effective_descriptor(row["acl"]) == _effective_descriptor(expected[name]["acl"])
+            assert row.get("sha256") == expected[name].get("sha256")
         assert not any((root / "cluster").iterdir())
         print(
             "::notice::PASS: native NTFS service accounts, administrator credential access and private bootstrap directory",
