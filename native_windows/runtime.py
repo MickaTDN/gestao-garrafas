@@ -36,13 +36,15 @@ def environment(root, *, owner=False):
     return env
 
 
-def manage(root, *arguments):
+def manage(root, *arguments, release=None):
     state = read_state(root)
-    release = Path(state["release"])
+    release = Path(release if release is not None else state["release"])
+    env = environment(root, owner=True)
+    env["PYTHONPATH"] = str(release / "app")
     try:
         subprocess.run(
             [str(release / "python/python.exe"), "-B", str(release / "app/manage.py"), *arguments],
-            env=environment(root, owner=True),
+            env=env,
             cwd=release / "app",
             check=True,
             timeout=600,
@@ -75,6 +77,10 @@ def service(root, kind, stop_file):
     permitted = permit.is_file() and permit.read_text() == state["release"]
     if kind != "postgres" and (root / "maintenance.json").exists() and not permitted:
         raise UnsafeOperation("Arranque bloqueado por manutenção incompleta.")
+    if kind != "postgres":
+        from .credentials import require_clean
+
+        require_clean(root)
     ready_file = Path(str(stop_file) + ".ready")
     if kind == "postgres":
         # PostgreSQL owns WAL and crash recovery. Never use fsync=off or immediate shutdown.
@@ -82,14 +88,18 @@ def service(root, kind, stop_file):
 
         pg = release / "postgres/bin/pg_ctl.exe"
         if not (root / "cluster/PG_VERSION").is_file():
-            bootstrap = root / "runtime/postgres/bootstrap-password"
+            from .bootstrap_pipe import password_pipe
+            from .credentials import BOOTSTRAP, _service_sid, path_for, read
+            from .windows import SERVICES
+
+            bootstrap = path_for(root, BOOTSTRAP)
             if not bootstrap.is_file() or any((root / "cluster").iterdir()):
                 raise UnsafeOperation(
                     "Cluster ausente/incompleto: inicialização automática recusada."
                 )
-            try:
-                if Path(stop_file).exists():
-                    raise UnsafeOperation("Arranque cancelado; preserve o cluster e o diário.")
+            if Path(stop_file).exists():
+                raise UnsafeOperation("Arranque cancelado; preserve o cluster e o diário.")
+            with password_pipe(read(root, BOOTSTRAP), _service_sid(SERVICES["postgres"])) as endpoint:
                 command(
                     root,
                     release,
@@ -103,20 +113,18 @@ def service(root, kind, stop_file):
                         "--builtin-locale=C.UTF-8",
                         "--auth=scram-sha-256",
                         "--pwfile",
-                        str(bootstrap),
+                        endpoint,
                     ],
                     timeout=120,
                     bootstrap=True,
                 )
-                (root / "cluster/postgresql.conf").write_text(
-                    f"listen_addresses = '127.0.0.1'\nport = {state['db_port']}\nfsync = on\nsynchronous_commit = on\nfull_page_writes = on\npassword_encryption = 'scram-sha-256'\ntimezone = 'UTC'\n",
-                    encoding="ascii",
-                )
-                (root / "cluster/pg_hba.conf").write_text(
-                    "host all all 127.0.0.1/32 scram-sha-256\n", encoding="ascii"
-                )
-            finally:
-                bootstrap.unlink(missing_ok=True)
+            (root / "cluster/postgresql.conf").write_text(
+                f"listen_addresses = '127.0.0.1'\nport = {state['db_port']}\nfsync = on\nsynchronous_commit = on\nfull_page_writes = on\npassword_encryption = 'scram-sha-256'\ntimezone = 'UTC'\n",
+                encoding="ascii",
+            )
+            (root / "cluster/pg_hba.conf").write_text(
+                "host all all 127.0.0.1/32 scram-sha-256\n", encoding="ascii"
+            )
         if Path(stop_file).exists():
             raise UnsafeOperation("Arranque cancelado; preserve o cluster e o diário.")
         command(

@@ -69,17 +69,14 @@ class BackupCredentialTests(TestCase):
             backup_vault.crypt(cipher[:-12] + b"altered data", decrypt=True)
 
     def test_machine_vault_is_excluded_from_automatic_backup_copy(self):
-        from native_windows.maintenance import copy_backup_directory
+        from native_windows.maintenance import backup_sources
 
         source = self.root / "secrets"
-        (source / "backup-vault.dpapi").write_bytes(b"machine-bound")
-        target = self.root / "staging"
-        copy_backup_directory(source, target)
-        self.assertFalse((target / "backup-vault.dpapi").exists())
-        self.assertEqual(
-            (target / "recovery-envelope.json").read_bytes(),
-            (source / "recovery-envelope.json").read_bytes(),
-        )
+        for name in ("backup-vault.dpapi", "owner.dpapi", "owner.json", "app.json.new"):
+            (source / name).write_bytes(b"synthetic excluded credential")
+        files = dict(backup_sources(self.root))
+        self.assertEqual(files["secrets/recovery-envelope.json"], source / "recovery-envelope.json")
+        self.assertEqual(set(files), {"secrets/recovery-envelope.json"})
 
     def test_vault_replacement_stages_outside_the_backup_snapshot(self):
         path = self.root / "secrets" / backup_vault.NAME
@@ -93,6 +90,7 @@ class BackupCredentialTests(TestCase):
             patch("native_windows.backup_vault.administrator"),
             patch("native_windows.backup_vault.crypt", return_value=b"new encrypted vault"),
             patch("native_windows.backup_vault.protect", side_effect=check_staging),
+            patch("native_windows.backup_vault.native"),
         ):
             backup_vault.save(self.root, {"password": "synthetic"})
         self.assertEqual(path.read_bytes(), b"new encrypted vault")

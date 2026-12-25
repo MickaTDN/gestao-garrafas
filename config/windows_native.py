@@ -17,11 +17,16 @@ if (
 ):
     raise ImproperlyConfigured("Marcador da instalação nativa inválido.")
 _owner = os.environ.get("GVA_MAINTENANCE") == "1"
-_credentials = json.loads(
-    (_root / "secrets" / ("owner.json" if _owner else "app.json")).read_text()
-)
-os.environ["DJANGO_SECRET_KEY"] = _credentials["django_key"]
-from .settings import *  # noqa: E402,F403
+from native_windows.credentials import read as _read_credentials  # noqa: E402
+
+_credentials = _read_credentials(_root, "owner" if _owner else "app")
+# The shared settings require a value during import. Only the native settings
+# below publish the real key, and no secret is put in the process environment.
+os.environ["DJANGO_SECRET_KEY"] = "unused-native-profile-placeholder"
+try:
+    from .settings import *  # noqa: E402,F403
+finally:
+    os.environ.pop("DJANGO_SECRET_KEY", None)
 
 PRODUCTION = False  # Dedicated HTTP-loopback exception; no general production downgrade.
 DEBUG = False

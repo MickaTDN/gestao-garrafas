@@ -2,13 +2,15 @@
 
 import json
 
+from native_windows.gateway_secrets import backend_token
+
 from .windows_native import *  # noqa: F403
 from .windows_native import _root
 
 _wifi = json.loads((_root / "secrets/management-wifi/config.json").read_text())
 ALLOWED_HOSTS = [_wifi["hostname"]]
 WIFI_ORIGIN = f"https://{_wifi['hostname']}:{_wifi['port']}"
-WIFI_PROXY_TOKEN = _wifi["proxy_token"]
+WIFI_PROXY_TOKEN = backend_token()
 WIFI_BACKEND_PORT = _wifi["backend_port"]
 WIFI_DATA_ROOT = str(_root)
 CSRF_TRUSTED_ORIGINS = [WIFI_ORIGIN]

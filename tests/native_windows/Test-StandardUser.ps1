@@ -20,7 +20,7 @@ root=Path(sys.argv[1]);output=Path(sys.argv[2])
 state=json.loads((root/'installation.json').read_text())
 with urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://127.0.0.1:'+str(state['http_port'])+'/entrar/',timeout=10) as response:
  assert response.status==200
-for name in ('secrets/owner.json','secrets/app.json','signing/signing.pem','cluster/PG_VERSION'):
+for name in ('secrets/owner.dpapi','secrets/app.dpapi','secrets/backup-vault.dpapi','signing/signing.pem','cluster/PG_VERSION'):
  try:
   (root/name).read_bytes()
  except PermissionError:

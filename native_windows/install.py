@@ -11,6 +11,7 @@ from pathlib import Path
 import psycopg
 from psycopg import sql
 
+from . import credentials
 from .crypto_backup import create_recovery_key
 from .maintenance import connection, grants
 from .package import UnsafeOperation, digest, refuse_reparse
@@ -51,7 +52,6 @@ def run_provision(release, request, *, root=None):
 def prepare_acl(root):
     root = Path(root)
     protect(root, [(kind, "RX") for kind in SERVICES])
-    native(["icacls.exe", root, "/grant:r", "*S-1-5-32-545:(OI)(CI)RX"])
     for name, rights in {
         "cluster": [("postgres", "M")],
         "runtime": [(kind, "RX") for kind in SERVICES],
@@ -69,11 +69,9 @@ def prepare_acl(root):
         path = root / name
         path.mkdir(parents=True, exist_ok=True)
         protect(path, rights)
-    # Web process must not read the migration/backup credentials.
-    protect(root / "secrets/owner.json", [("backup", "R")])
-    protect(
-        root / "secrets/app.json", [("web", "R"), ("backup", "R"), ("receiver", "R"), ("wifi", "R")]
-    )
+    private = root / "secrets"
+    native(["icacls.exe", private, "/setowner", "*S-1-5-32-544"])
+    native(["icacls.exe", private, "/grant:r", f"NT SERVICE\\{SERVICES['postgres']}:RX"])
     if (root / "secrets/backup-vault.dpapi").exists():
         protect(root / "secrets/backup-vault.dpapi")
     if (root / "secrets/recovery-envelope.json").exists():
@@ -87,11 +85,28 @@ def prepare_acl(root):
             for item in target.rglob("*"):
                 protect(item, [(account, "R"), ("backup", "R")])
 
+    native(["icacls.exe", root, "/grant:r", "*S-1-5-32-545:(OI)(CI)RX"])
 
-def wait_database(root):
+
+def wait_postgres_service(root, *, timeout=120):
+    from .windows import service_state
+
+    for _ in range(timeout):
+        status = service_state(SERVICES["postgres"])
+        if status == 4:
+            return
+        if status in (None, 1):
+            from .postgres_process import startup_failure
+
+            raise UnsafeOperation("O serviço PostgreSQL parou: " + startup_failure(root))
+        time.sleep(1)
+    raise UnsafeOperation("O PostgreSQL não ficou pronto para manutenção.")
+
+
+def wait_database(root, *, legacy=False):
     for _ in range(60):
         try:
-            with connection(root):
+            with connection(root, legacy=legacy):
                 return
         except psycopg.OperationalError:
             time.sleep(1)
@@ -101,8 +116,8 @@ def wait_database(root):
 def create_cluster(root):
     root = Path(root)
     state = read_state(root)
-    owner = json.loads((root / "secrets/owner.json").read_text())
-    app = json.loads((root / "secrets/app.json").read_text())
+    owner = credentials.read(root, "owner")
+    app = credentials.read(root, "app")
     cluster_password = secrets.token_urlsafe(48)
     if any((root / "cluster").iterdir()):
         raise UnsafeOperation(
@@ -110,12 +125,12 @@ def create_cluster(root):
         )
     # initdb must run as the low-privilege PostgreSQL identity. Running it as
     # elevated installer would drop admin groups and lose access to the private DACL.
-    password_file = root / "runtime/postgres/bootstrap-password"
-    with password_file.open("x") as handle:
-        handle.write(cluster_password)
-    native(["sc.exe", "config", SERVICES["postgres"], "start=", "demand"])
-    native(["sc.exe", "start", SERVICES["postgres"]])
-    for attempt in range(60):
+    password_file = credentials.path_for(root, credentials.BOOTSTRAP)
+    credentials.write(root, credentials.BOOTSTRAP, cluster_password)
+    try:
+        native(["sc.exe", "config", SERVICES["postgres"], "start=", "demand"])
+        native(["sc.exe", "start", SERVICES["postgres"]])
+        wait_postgres_service(root, timeout=240)
         try:
             cluster = psycopg.connect(
                 host="127.0.0.1",
@@ -124,35 +139,31 @@ def create_cluster(root):
                 user="gva_cluster",
                 password=cluster_password,
                 autocommit=True,
-                connect_timeout=2,
+                connect_timeout=5,
             )
-            break
         except psycopg.OperationalError:
-            if attempt == 59:
-                raise
-            from .postgres_process import startup_failure
-            from .windows import service_state
-
-            if service_state(SERVICES["postgres"]) == 1:
-                raise UnsafeOperation("O serviço PostgreSQL parou: " + startup_failure(root))
-            time.sleep(1)
-    with cluster:
-        cluster.execute(
-            sql.SQL(
-                "CREATE ROLE gva_owner LOGIN NOSUPERUSER CREATEDB NOCREATEROLE PASSWORD {}"
-            ).format(sql.Literal(owner["password"]))
-        )
-        cluster.execute(
-            sql.SQL(
-                "CREATE ROLE gva_web LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD {}"
-            ).format(sql.Literal(app["password"]))
-        )
-        cluster.execute(
-            sql.SQL("CREATE DATABASE {} OWNER gva_owner TEMPLATE template0").format(
-                sql.Identifier(state["database"])
+            raise UnsafeOperation(
+                "O PostgreSQL não aceitou a credencial temporária de inicialização."
+            ) from None
+        with cluster:
+            cluster.execute(
+                sql.SQL(
+                    "CREATE ROLE gva_owner LOGIN NOSUPERUSER CREATEDB NOCREATEROLE PASSWORD {}"
+                ).format(sql.Literal(cluster.pgconn.encrypt_password(owner["password"].encode(), b"gva_owner", b"scram-sha-256").decode()))
             )
-        )
-        cluster.execute("ALTER ROLE gva_cluster NOLOGIN")
+            cluster.execute(
+                sql.SQL(
+                    "CREATE ROLE gva_web LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD {}"
+                ).format(sql.Literal(cluster.pgconn.encrypt_password(app["password"].encode(), b"gva_web", b"scram-sha-256").decode()))
+            )
+            cluster.execute(
+                sql.SQL("CREATE DATABASE {} OWNER gva_owner TEMPLATE template0").format(
+                    sql.Identifier(state["database"])
+                )
+            )
+            cluster.execute("ALTER ROLE gva_cluster NOLOGIN PASSWORD NULL")
+    finally:
+        password_file.unlink(missing_ok=True)
     # No cluster-superuser credential retained in the installed application.
 
 
@@ -234,12 +245,6 @@ def initial(root, release, manifest, request, trust_path):
         mark("register-services")
         configure(root, release, create=True)
         (root / "secrets").mkdir()
-        django_key = secrets.token_urlsafe(64)
-        for name, user in (("owner", "gva_owner"), ("app", "gva_web")):
-            write_json(
-                root / f"secrets/{name}.json",
-                {"username": user, "password": secrets.token_urlsafe(48), "django_key": django_key},
-            )
         write_json(root / "backup-policy.json", {"retain": 14, "copy_to": None})
         (root / "recovery-public.pem").write_bytes(public)
         with recovery.open("xb") as stream:
@@ -247,6 +252,7 @@ def initial(root, release, manifest, request, trust_path):
         protect(recovery)
         mark("acl")
         prepare_acl(root)
+        credentials.initialize(root)
         from .backup_vault import bind_recovered
         from .portable import envelope
 

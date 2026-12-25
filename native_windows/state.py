@@ -6,17 +6,22 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from .package import UnsafeOperation
+from .package import UnsafeOperation, refuse_reparse
 
 
-def write_json(path, value):
+def write_json(path, value, *, durable=False):
     path = Path(path)
     temporary = path.with_name(path.name + ".new")
     with temporary.open("w", encoding="utf-8") as stream:
         json.dump(value, stream, ensure_ascii=False, sort_keys=True)
         stream.flush()
         os.fsync(stream.fileno())
-    os.replace(temporary, path)
+    if durable and os.name == "nt":
+        from .quarantine import durable_move
+
+        durable_move(temporary, path, replace=True)
+    else:
+        os.replace(temporary, path)
 
 
 @contextmanager
@@ -58,40 +63,70 @@ def update(root, manifest, actions):
     root = Path(root)
     journal = root / "maintenance.json"
     with exclusive(root):
-        if journal.exists():
-            raise UnsafeOperation(
-                "Manutenção interrompida: é necessário recuperar com a informática."
-            )
+        refuse_reparse(journal)
+        refuse_reparse(journal.with_name(journal.name + ".new"))
         previous = json.loads((root / "installation.json").read_text())
+        record = json.loads(journal.read_text()) if journal.exists() else None
         check_services = getattr(actions, "check_services", None)
         if check_services is not None:
             check_services(previous)
-        record = {
-            "schema": 2,
-            "id": str(uuid.uuid4()),
-            "from": previous["version"],
-            "to": manifest["version"],
-            "package_sha256": previous.get("package_sha256"),
-            "phase": "prepared",
-        }
-        write_json(journal, record)
-        migration_started = False
+        seal = getattr(actions, "seal_credentials", None)
+        resuming = record is not None
+        if resuming:
+            try:
+                operation = str(uuid.UUID(record["id"]))
+            except (TypeError, ValueError, KeyError, AttributeError):
+                raise UnsafeOperation("Identificador de manutenção inválido. Preserve o diário.") from None
+            if (
+                record["id"] != operation or seal is None or record.get("schema") != 2 or record.get("phase") != "credentials-migrating"
+                or record.get("instance") != previous.get("instance")
+                or record.get("package_sha256") != previous.get("package_sha256")
+                or record.get("from") != previous["version"] or record.get("to") != manifest["version"]
+                or record.get("target_sha256") != actions.package_sha256
+            ):
+                raise UnsafeOperation("Manutenção interrompida: use o pacote autenticado e preserve a cópia anterior.")
+            actions.verify_rotation_backup(record)
+            record.pop("failed", None)
+        else:
+            record = {
+                "schema": 2,
+                "id": str(uuid.uuid4()),
+                "from": previous["version"],
+                "to": manifest["version"],
+                "package_sha256": previous.get("package_sha256"),
+                "phase": "prepared",
+            }
+            write_json(journal, record)
+        migration_started = resuming
         try:
             # Disables service autostart BEFORE any migration. Reboot cannot start old code.
-            for phase, operation in (
-                ("services-disabled", actions.disable),
-                ("services-stopped", actions.stop),
-                ("backup-restored-and-verified", actions.backup_and_restore_check),
-                ("migrated", actions.migrate),
-                ("health-verified", actions.health),
-            ):
-                if phase == "migrated":
-                    record["phase"] = "migration-started"
+            if resuming:
+                actions.disable()
+                actions.stop()
+            else:
+                for phase, operation in (
+                    ("services-disabled", actions.disable),
+                    ("services-stopped", actions.stop),
+                    ("backup-restored-and-verified", actions.backup_and_restore_check),
+                ):
+                    result = operation()
+                    if phase == "backup-restored-and-verified" and result:
+                        record["backup"] = result
+                    record["phase"] = phase
                     write_json(journal, record)
-                    migration_started = True
-                result = operation()
-                if phase == "backup-restored-and-verified" and result:
-                    record["backup"] = result
+            if seal is not None and (resuming or actions.needs_credential_migration()):
+                record.update(
+                    phase="credentials-migrating", instance=previous["instance"],
+                    target_sha256=actions.package_sha256,
+                )
+                write_json(journal, record, durable=True)
+                migration_started = True
+                seal()
+            record["phase"] = "migration-started"
+            write_json(journal, record)
+            migration_started = True
+            for phase, operation in (("migrated", actions.migrate), ("health-verified", actions.health)):
+                operation()
                 record["phase"] = phase
                 write_json(journal, record)
             # Activation is the final commit point; same data root and identity.

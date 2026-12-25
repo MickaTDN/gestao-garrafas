@@ -420,9 +420,11 @@ def inputs(root, request, trust):
                 "secrets/backup-vault.dpapi",
                 "recovery-public.pem",
                 "secrets/recovery-envelope.json",
-                "secrets/owner.json",
-                "secrets/app.json",
             )
+        )
+        or not any(
+            all((root / "secrets" / (role + suffix)).is_file() for role in ("owner", "app"))
+            for suffix in (".dpapi", ".json")
         )
         or {entry.name for entry in program.iterdir()} != {"releases"}
         or any(
@@ -590,16 +592,46 @@ def verify_sealed_tree(tree, expected):
             raise UnsafeOperation("Os bytes arquivados mudaram durante a proteção.")
 
 
+def _effective_descriptor(sddl):
+    # NTFS may recalculate the automatic inheritance bookkeeping flags after
+    # a SetFileSecurity call. Keep protection, owner/group and every ACE flag.
+    identity, dacl = sddl.split("D:", 1)
+    flags, opener, aces = dacl.partition("(")
+    return identity, flags.replace("AI", "").replace("AR", ""), opener + aces
+
+
+def restore_archived_tree(tree, expected):
+    from .ntfs_security import restore_privilege, set_sddl
+
+    verify_sealed_tree(tree, expected)
+    admit_trees({"data": expected})
+    with restore_privilege():
+        # Restore parents before children so inheritable ACE propagation cannot
+        # overwrite the descriptors already restored on child objects.
+        for name in sorted(expected, key=lambda value: (value.count("/"), value != ".", value)):
+            set_sddl(tree / name, expected[name]["acl"])
+    actual = inventory(tree)
+    if actual.keys() != expected.keys():
+        raise UnsafeOperation("A árvore mudou durante a reposição das permissões.")
+    for name, row in actual.items():
+        before = expected[name]
+        if (
+            _effective_descriptor(row["acl"]) != _effective_descriptor(before["acl"])
+            or any(row.get(field) != before.get(field) for field in ("size", "sha256"))
+        ):
+            raise UnsafeOperation("As permissões ou os bytes originais não foram repostos.")
+
+
 def preview(root, request, trust):
     summary, _, _, _ = inputs(root, request, trust)
     return {**summary, "token": fingerprint([summary, request["ddn"]])}
 
 
-def durable_move(source, target):
-    # Same volume, no replacement. Wait for the filesystem move to finish.
+def durable_move(source, target, *, replace=False):
+    # Same volume. Wait for the filesystem move to finish.
     if not ctypes.windll.kernel32.MoveFileExW(
-        str(source), str(target), 8
-    ):  # MOVEFILE_WRITE_THROUGH
+        str(source), str(target), 8 | int(replace)
+    ):  # MOVEFILE_WRITE_THROUGH | optional MOVEFILE_REPLACE_EXISTING
         raise UnsafeOperation(
             "Não foi possível efetuar a mudança de pasta sem substituir outro destino."
         )

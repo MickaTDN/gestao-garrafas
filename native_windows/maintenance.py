@@ -1,12 +1,13 @@
 """Verified native backups, new-database rehearsals and migration orchestration."""
 
+import concurrent.futures
 import hashlib
+import io
 import json
 import os
 import shutil
 import subprocess
 import tarfile
-import tempfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,22 +15,25 @@ from pathlib import Path
 import psycopg
 from psycopg import sql
 
-from .crypto_backup import decrypt, encrypt
-from .package import UnsafeOperation, digest, regular_tree
+from . import backup_origin, credentials
+from .crypto_backup import decrypt, encrypt, stream_digest, wrap_django_key
+from .encrypted_spool import EncryptedSpool
+from .gateway_secrets import CONFIGS, public_config, retire_legacy_tokens
+from .package import UnsafeOperation, digest, refuse_reparse, verify
 from .runtime import environment, manage, read_state
 from .state import exclusive, write_json
 from .windows import SERVICES, activate, configure, disable_all, native, stop_all
 
 
-def connection(root, database=None):
+def connection(root, database=None, *, credential=None, legacy=False):
     state = read_state(root)
-    credentials = json.loads((Path(root) / "secrets/owner.json").read_text())
+    credential = credential if credential is not None else credentials.owner_for_backup(root, legacy=legacy)
     conn = psycopg.connect(
         host="127.0.0.1",
         port=state["db_port"],
         dbname=database or state["database"],
-        user=credentials["username"],
-        password=credentials["password"],
+        user=credential["username"],
+        password=credential["password"],
         autocommit=True,
         connect_timeout=5,
     )
@@ -40,11 +44,11 @@ def connection(root, database=None):
     return conn
 
 
-def pg_tool(root, name, database, *, stdout=None, stdin=None, snapshot=None):
+def pg_tool(root, name, database, *, stdout=None, stdin=None, snapshot=None, legacy=False):
     state = read_state(root)
-    credentials = json.loads((Path(root) / "secrets/owner.json").read_text())
+    credential = credentials.owner_for_backup(root, legacy=legacy)
     env = environment(root, owner=True)
-    env["PGPASSWORD"] = credentials["password"]
+    env["PGPASSWORD"] = credential["password"]
     args = [
         str(Path(state["release"]) / f"postgres/bin/{name}.exe"),
         "--host",
@@ -52,7 +56,7 @@ def pg_tool(root, name, database, *, stdout=None, stdin=None, snapshot=None):
         "--port",
         str(state["db_port"]),
         "--username",
-        credentials["username"],
+        credential["username"],
         "--no-owner",
         "--no-acl",
     ]
@@ -63,15 +67,28 @@ def pg_tool(root, name, database, *, stdout=None, stdin=None, snapshot=None):
     )
     if snapshot is not None:
         args += ["--snapshot", snapshot]
-    subprocess.run(
-        args,
-        env=env,
-        stdout=stdout,
-        stdin=stdin,
-        stderr=subprocess.DEVNULL,
-        check=True,
-        timeout=1800,
-    )
+    # libpq needs the password in the child process only. Neither inherited
+    # environment of this process nor its command line/file system carries it.
+    with subprocess.Popen(
+        args, env=env, stderr=subprocess.DEVNULL,
+        stdout=subprocess.PIPE if stdout is not None else subprocess.DEVNULL,
+        stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+    ) as process, concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        def transfer():
+            if stdout is not None:
+                shutil.copyfileobj(process.stdout, stdout, 1024 * 1024)
+            if stdin is not None:
+                with process.stdin:
+                    shutil.copyfileobj(stdin, process.stdin, 1024 * 1024)
+
+        task = pool.submit(transfer)
+        try:
+            task.result(timeout=1800)
+            if process.wait(timeout=30):
+                raise UnsafeOperation("O comando de cópia/restauro PostgreSQL falhou.")
+        except Exception:
+            process.kill()
+            raise UnsafeOperation("Falha na transferência de dados da cópia/restauro PostgreSQL.") from None
 
 
 def evidence(conn):
@@ -120,7 +137,7 @@ def matching_evidence(actual, expected):
     )
 
 
-def validate_material(root):
+def validate_material(root, *, legacy=False):
     """A restorable database without its matching signing identity is insufficient."""
     import base64
 
@@ -135,8 +152,6 @@ def validate_material(root):
     if state.get("package_sha256") != digest(Path(state["release"]).parent / "package.json"):
         raise UnsafeOperation("Pacote instalado inconsistente. Backup/atualização recusados.")
     required = (
-        "secrets/owner.json",
-        "secrets/app.json",
         "signing/signing.pem",
         "signing/origin.vatrust.json",
         "package-policy.json",
@@ -158,7 +173,7 @@ def validate_material(root):
     public = base64.urlsafe_b64encode(der).rstrip(b"=").decode()
     if not any(item["spki"] == public for item in trust["keys"]):
         raise UnsafeOperation("A confiança Android não corresponde à chave da instalação.")
-    with connection(root) as conn:
+    with connection(root, legacy=legacy) as conn:
         # Provisioning uses the same lock; never inspect a half-written pair.
         # The connection closes on exit, also releasing this session lock.
         conn.execute("SELECT pg_advisory_lock(73194622)")
@@ -203,18 +218,33 @@ def validate_pending_material(root, *, needed):
         ) from error
 
 
-def copy_backup_directory(source, target):
-    shutil.copytree(
-        source,
-        target,
-        ignore=shutil.ignore_patterns("backup-vault.dpapi") if source.name == "secrets" else None,
-    )
+def backup_sources(root):
+    for name in (
+        "installation.json", "backup-policy.json", "recovery-public.pem",
+        "package-policy.json", "secrets", "signing", "tls", "publisher.json",
+        "runtime/web/documents",
+    ):
+        source = root / name
+        refuse_reparse(source)
+        if source.is_dir():
+            for child in source.rglob("*"):
+                if name == "secrets" and (
+                    child.name.casefold() in credentials.LEGACY
+                    or child.suffix.casefold() == ".dpapi"
+                    or child.name.startswith(".credential-")
+                ):
+                    continue
+                refuse_reparse(child)
+                if child.is_file():
+                    yield child.relative_to(root).as_posix(), child
+        elif source.is_file():
+            yield name, source
 
 
-def backup(root, *, recovery_envelope=None, prune=True):
+def backup(root, *, recovery_envelope=None, prune=True, legacy=False):
     root = Path(root)
     state = read_state(root)
-    validate_material(root)
+    validate_material(root, legacy=legacy)
     envelope_path = root / "secrets/recovery-envelope.json"
     if recovery_envelope is None and envelope_path.exists():
         recovery_envelope = json.loads(envelope_path.read_text())
@@ -229,10 +259,10 @@ def backup(root, *, recovery_envelope=None, prune=True):
         raise UnsafeOperation("A retenção deve conservar entre 2 e 1000 backups.")
     with (
         exclusive(target_root),
-        tempfile.TemporaryDirectory(prefix=".building-", dir=target_root) as temporary,
+        EncryptedSpool(target_root) as dump,
+        EncryptedSpool(target_root) as archive,
     ):
-        staging = Path(temporary)
-        with connection(root) as conn:
+        with connection(root, legacy=legacy) as conn:
             size = conn.execute("SELECT pg_database_size(current_database())").fetchone()[0]
             if shutil.disk_usage(target_root).free < 3 * size + 256 * 1024**2:
                 raise UnsafeOperation(
@@ -244,49 +274,47 @@ def backup(root, *, recovery_envelope=None, prune=True):
                 conn.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 snapshot = conn.execute("SELECT pg_export_snapshot()").fetchone()[0]
                 before = evidence(conn)
-                with (staging / "database.dump").open("xb") as output:
-                    pg_tool(root, "pg_dump", state["database"], stdout=output, snapshot=snapshot)
-                # Config, signing keys and certificates are inside the ENCRYPTED archive only.
-                for name in (
-                    "installation.json",
-                    "backup-policy.json",
-                    "recovery-public.pem",
-                    "package-policy.json",
-                    "secrets",
-                    "signing",
-                    "tls",
-                    "publisher.json",
-                    "runtime/web/documents",
-                ):
-                    source = root / name
-                    if source.is_dir():
-                        # Exclude the machine-bound admin-only vault before opening files.
-                        copy_backup_directory(source, staging / name)
-                    elif source.is_file():
-                        shutil.copy2(source, staging / name)
-                manifest = {
-                    "schema": 1,
-                    "instance": state["instance"],
-                    "version": state["version"],
-                    "package_sha256": state["package_sha256"],
-                    "channel": state["channel"],
-                    "evidence": before,
-                    "files": regular_tree(staging),
+                pg_tool(root, "pg_dump", state["database"], stdout=dump, snapshot=snapshot, legacy=legacy)
+                dump_hash, dump_size = stream_digest(dump)
+                django_key = credentials.owner_for_backup(root, legacy=legacy)["django_key"]
+                wrapped = wrap_django_key(django_key, (root / "recovery-public.pem").read_bytes())
+                files = {
+                    "database.dump": {"size": dump_size, "sha256": dump_hash},
+                    "secrets/django-key.portable": {
+                        "size": len(wrapped), "sha256": hashlib.sha256(wrapped).hexdigest(),
+                    },
                 }
+                with tarfile.open(fileobj=archive, mode="w") as handle:
+                    add_backup_entry(handle, "database.dump", dump, dump_size)
+                    add_backup_entry(handle, "secrets/django-key.portable", io.BytesIO(wrapped), len(wrapped))
+                    for name, source in backup_sources(root):
+                        with source.open("rb") as stream:
+                            if name in CONFIGS:
+                                safe_config = json.dumps(public_config(stream), sort_keys=True).encode()
+                                stream = io.BytesIO(safe_config)
+                            sha256, size = stream_digest(stream)
+                            files[name] = {"size": size, "sha256": sha256}
+                            add_backup_entry(handle, name, stream, size)
+                    snapshot_manifest = {
+                        "schema": 1,
+                        "instance": state["instance"],
+                        "version": state["version"],
+                        "package_sha256": state["package_sha256"],
+                        "channel": state["channel"],
+                        "evidence": before,
+                        "files": files,
+                    }
+                    snapshot_manifest["producer"] = backup_origin.sign(
+                        snapshot_manifest, (root / "signing/signing.pem").read_bytes(),
+                    )
+                    manifest = json.dumps(snapshot_manifest, sort_keys=True).encode()
+                    add_backup_entry(handle, "manifest.json", io.BytesIO(manifest), len(manifest))
             finally:
                 conn.execute("ROLLBACK")
                 conn.execute("SELECT pg_advisory_unlock(73194621)")
                 conn.execute("SELECT pg_advisory_unlock(73194622)")
-        write_json(staging / "manifest.json", manifest)
-        archive = staging / "backup.tar"
-        with tarfile.open(archive, "w") as handle:
-            for name in [*manifest["files"], "manifest.json"]:
-                handle.add(staging / name, arcname=name, recursive=False)
-        verify_archive(archive)
-        # The private staging archive is still available to the owner-role backup
-        # service: rehearse restoration before encryption, without a private key.
-        # A failed rehearsal cannot publish/prune away an older recoverable copy.
-        restore_check(root, archive)
+        # Restoring the authenticated scratch archive is required before publication.
+        restore_check(root, archive, legacy=legacy)
         target = target_root / (
             "gva-"
             + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -304,10 +332,13 @@ def backup(root, *, recovery_envelope=None, prune=True):
                 "package_sha256": state["package_sha256"],
                 "channel": state["channel"],
                 "created_at": datetime.now(timezone.utc).isoformat(),
+                "producer_proof": 1,
             },
             recovery_envelope=recovery_envelope,
         )
-        # Record transport integrity. GCM authentication is checked during recovery/update.
+        # Store transport integrity and a rehearsal receipt. The producer
+        # signature lives in the portable manifest and survives file export.
+        origin = backup_origin.verify(snapshot_manifest, required=True)
         write_json(
             target.with_suffix(".sha256.json"),
             {
@@ -315,6 +346,7 @@ def backup(root, *, recovery_envelope=None, prune=True):
                 "size": target.stat().st_size,
                 "authenticated": True,
                 "restore_verified": True,
+                "producer_sha256": origin["sha256"],
             },
         )
         destination = config.get("copy_to")
@@ -339,8 +371,21 @@ def backup(root, *, recovery_envelope=None, prune=True):
         return target
 
 
+def add_backup_entry(archive, name, source, size):
+    info = tarfile.TarInfo(name)
+    info.size = size
+    archive.addfile(info, source)
+
+
+def open_archive(source):
+    if hasattr(source, "read"):
+        source.seek(0)
+        return tarfile.open(fileobj=source, mode="r:")
+    return tarfile.open(source, "r:")
+
+
 def verify_archive(path):
-    with tarfile.open(path, "r:") as archive:
+    with open_archive(path) as archive:
         members = archive.getmembers()
         if len(members) > 50000 or any(
             not item.isfile() or item.size > 100 * 1024**3 for item in members
@@ -348,7 +393,7 @@ def verify_archive(path):
             raise UnsafeOperation("Backup com membros inválidos.")
         names = [item.name for item in members]
         if (
-            len(names) != len(set(names))
+            len(names) != len({name.casefold() for name in names})
             or "manifest.json" not in names
             or archive.getmember("manifest.json").size > 16 * 1024 * 1024
         ):
@@ -369,7 +414,7 @@ def verify_archive(path):
                 "\\" in name
                 or ":" in name
                 or name.startswith("/")
-                or any(part in ("", ".", "..") for part in name.split("/"))
+                or any(not part or part.endswith((".", " ")) for part in name.split("/"))
             ):
                 raise UnsafeOperation("Caminho inválido no backup.")
             if (
@@ -398,7 +443,37 @@ def verify_archive(path):
                     h.update(block)
             if h.hexdigest() != expected["sha256"]:
                 raise UnsafeOperation("Integridade do backup falhou.")
+        backup_origin.verify(manifest)
         return manifest
+
+
+def backup_member(data, name):
+    return data.extractfile(name) if isinstance(data, tarfile.TarFile) else (data / name).open("rb")
+
+
+def has_backup_member(data, name):
+    return name in data.getnames() if isinstance(data, tarfile.TarFile) else (data / name).is_file()
+
+
+def restore_material(data, root):
+    """Materialize operational files only after successful archive verification."""
+    prefixes = ("secrets/", "signing/", "tls/", "runtime/web/documents/")
+    names = {"recovery-public.pem", "backup-policy.json", "publisher.json"}
+    excluded = {"secrets/" + name for name in (*credentials.LEGACY, "django-key.portable")}
+    members = data.getnames() if isinstance(data, tarfile.TarFile) else (
+        item.relative_to(data).as_posix() for item in data.rglob("*") if item.is_file()
+    )
+    for name in members:
+        if name.casefold() in excluded or name.casefold().endswith(".dpapi"):
+            continue
+        if name.startswith(prefixes) or name in names:
+            destination = root / name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with destination.open("xb") as target, backup_member(data, name) as source:
+                if name in CONFIGS:
+                    target.write(json.dumps(public_config(source), sort_keys=True).encode())
+                else:
+                    shutil.copyfileobj(source, target)
 
 
 def extract_verified(path, target):
@@ -407,7 +482,7 @@ def extract_verified(path, target):
     if target.exists():
         raise UnsafeOperation("O destino de extração deve ser novo.")
     target.mkdir()
-    with tarfile.open(path) as archive:
+    with open_archive(path) as archive:
         for name in manifest["files"]:
             destination = target / name
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -416,7 +491,7 @@ def extract_verified(path, target):
     return manifest
 
 
-def restore_check(root, archive):
+def restore_check(root, archive, *, legacy=False):
     manifest = verify_archive(archive)
     state = read_state(root)
     if (
@@ -428,28 +503,27 @@ def restore_check(root, archive):
         raise UnsafeOperation("O backup não corresponde a esta instalação/versão.")
     database = "gva_restore_" + uuid.uuid4().hex
     # The rehearsal database is NEW and never substituted for the operational DB.
-    with connection(root, "postgres") as conn:
+    with connection(root, "postgres", legacy=legacy) as conn:
         conn.execute(
             sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(sql.Identifier(database))
         )
-    with (
-        tarfile.open(archive) as handle,
-        handle.extractfile("database.dump") as source,
-        tempfile.TemporaryFile() as dump,
-    ):
-        shutil.copyfileobj(source, dump)
-        dump.seek(0)
-        pg_tool(root, "pg_restore", database, stdin=dump)
-    with connection(root, database) as conn:
+    with open_archive(archive) as handle, handle.extractfile("database.dump") as source:
+        pg_tool(root, "pg_restore", database, stdin=source, legacy=legacy)
+    with connection(root, database, legacy=legacy) as conn:
         actual = evidence(conn)
         if not matching_evidence(actual, manifest["evidence"]):
             raise UnsafeOperation(
                 "O restauro de ensaio difere do original; preservado para diagnóstico."
             )
     # Only drop the generated rehearsal after exact verification; never accept an input DB name.
-    with connection(root, "postgres") as conn:
+    with connection(root, "postgres", legacy=legacy) as conn:
         conn.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(database)))
     return manifest
+
+
+def legacy_rotation_in_progress(root):
+    journal = root / "maintenance.json"
+    return journal.is_file() and json.loads(journal.read_text()).get("phase") == "credentials-migrating"
 
 
 class UpdateActions:
@@ -476,6 +550,45 @@ class UpdateActions:
         if previous != self.old:
             raise UnsafeOperation("A instalação mudou durante a preparação; repita a atualização.")
         assert_service_ownership(previous["release"])
+        if self.needs_credential_migration() or legacy_rotation_in_progress(self.root):
+            release = Path(previous["release"]).parent
+            policy = self.root / "package-policy.json"
+            refuse_reparse(release)
+            refuse_reparse(policy)
+            original = verify(release, policy)
+            if (
+                digest(release / "package.json") != previous["package_sha256"]
+                or original["version"] != previous["version"]
+                or original["channel"] != previous["channel"]
+            ):
+                raise UnsafeOperation("O pacote de origem não corresponde à instalação antes da rotação.")
+
+    def needs_credential_migration(self):
+        return credentials.legacy_present(self.root) or os.path.lexists(
+            credentials.path_for(self.root, credentials.MIGRATION)
+        )
+
+    def verify_rotation_backup(self, record):
+        from .recovery_wizard import update_backup
+
+        path, expected = update_backup(self.root, record, None)
+        if digest(path) != expected:
+            raise UnsafeOperation("A cópia anterior à rotação não corresponde ao recibo verificado.")
+
+    def seal_credentials(self):
+        from .credential_migration import rotate
+        from .windows import free_port
+
+        # Do not let a mixed pair drive wait_database(). Rotation itself probes
+        # old and new logins while exclusively owning the stopped SCM services.
+        stop_all()
+        free_port(self.old["db_port"])
+        native(["sc.exe", "config", SERVICES["postgres"], "start=", "demand"])
+        native(["sc.exe", "start", SERVICES["postgres"]])
+        from .install import wait_postgres_service
+
+        wait_postgres_service(self.root)
+        rotate(self.root, self.package_sha256)
 
     def disable(self):
         disable_all()
@@ -489,28 +602,28 @@ class UpdateActions:
         native(["sc.exe", "start", SERVICES["postgres"]])
         from .install import wait_database
 
-        wait_database(self.root)
+        wait_database(self.root, legacy=credentials.legacy_present(self.root))
 
     def backup_and_restore_check(self):
         self.database_start()
-        encrypted = backup(self.root)
-        with tempfile.TemporaryDirectory(dir=self.root / "backups", prefix=".verify-") as temp:
-            plain = Path(temp) / "verified.tar"
+        legacy = credentials.legacy_present(self.root)
+        encrypted = backup(self.root, legacy=legacy)
+        with EncryptedSpool(self.root / "backups") as plain:
             decrypt(
                 encrypted,
                 plain,
-                self.private_pem
-                if self.private_pem is not None
-                else self.recovery_key.read_bytes(),
+                self.private_pem if self.private_pem is not None else self.recovery_key.read_bytes(),
                 self.password,
             )
-            restore_check(self.root, plain)
+            restore_check(self.root, plain, legacy=legacy)
         self.password = ""
         self.private_pem = None
         return {"name": encrypted.name, "sha256": digest(encrypted)}
 
     def rollback_before_migration(self):
         # Called ONLY before entering migrate; no reverse migrations or restore over live data.
+        if credentials.legacy_present(self.root):
+            raise UnsafeOperation("O código anterior necessita de ficheiros claros. Recuperação controlada necessária.")
         if read_state(self.root) != self.old:
             raise UnsafeOperation("Estado alterado: recuperação automática recusada.")
         original = self.release
@@ -523,6 +636,7 @@ class UpdateActions:
 
     def migrate(self):
         # Old code never starts again. Schema migration runs as owner with NEW code.
+        retire_legacy_tokens(self.root)
         state_path = self.root / "installation.json"
         write_json(state_path, {**self.old, "release": str(self.release)})
         try:

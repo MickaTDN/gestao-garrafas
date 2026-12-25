@@ -1,0 +1,71 @@
+"""Domain-separated producer proof over the logical backup, not its encryption."""
+
+import base64
+import hashlib
+import json
+
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+
+from .package import UnsafeOperation
+
+CONTEXT = b"GVA-WINDOWS-BACKUP-PRODUCER-v1\x00"
+
+
+def _signed_bytes(snapshot):
+    return CONTEXT + json.dumps(
+        snapshot, sort_keys=True, ensure_ascii=True, separators=(",", ":"), allow_nan=False,
+    ).encode()
+
+
+def _public_bytes(key):
+    return key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+
+
+def sign(snapshot, private_pem):
+    key = serialization.load_pem_private_key(private_pem, password=None)
+    if not isinstance(key, ec.EllipticCurvePrivateKey) or not isinstance(key.curve, ec.SECP256R1):
+        raise UnsafeOperation("Chave de origem da cópia inválida.")
+    public = _public_bytes(key.public_key())
+    return {
+        "schema": 1,
+        "public": base64.b64encode(public).decode(),
+        "signature": base64.b64encode(key.sign(_signed_bytes(snapshot), ec.ECDSA(hashes.SHA256()))).decode(),
+    }
+
+
+def verify(manifest, *, required=False, trusted_keys=()):
+    proof = manifest.get("producer")
+    if proof is None:
+        if required:
+            raise UnsafeOperation("Falta a prova de origem da cópia.")
+        return {"status": "legacy", "sha256": None}
+    try:
+        if set(proof) != {"schema", "public", "signature"} or proof["schema"] != 1:
+            raise ValueError
+        public = base64.b64decode(proof["public"], validate=True)
+        signature = base64.b64decode(proof["signature"], validate=True)
+        key = serialization.load_der_public_key(public)
+        if not isinstance(key, ec.EllipticCurvePublicKey) or not isinstance(key.curve, ec.SECP256R1):
+            raise ValueError
+        key.verify(signature, _signed_bytes(
+            {name: value for name, value in manifest.items() if name != "producer"}
+        ), ec.ECDSA(hashes.SHA256()))
+        fingerprint = hashlib.sha256(_public_bytes(key)).hexdigest()
+    except Exception:
+        raise UnsafeOperation("A prova assinada de origem da cópia é inválida.") from None
+    if trusted_keys and fingerprint not in trusted_keys:
+        raise UnsafeOperation("A chave de origem da cópia diverge da identidade previamente registada.")
+    return {"status": "verified" if trusted_keys else "signed-unpinned", "sha256": fingerprint}
+
+
+def trust_fingerprints(path):
+    trust = json.loads(path.read_text(encoding="utf-8"))
+    fingerprints = set()
+    for entry in trust["keys"]:
+        encoded = entry["spki"]
+        der = base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True)
+        fingerprints.add(hashlib.sha256(der).hexdigest())
+    if not fingerprints:
+        raise UnsafeOperation("O registo de confiança da origem está vazio.")
+    return fingerprints

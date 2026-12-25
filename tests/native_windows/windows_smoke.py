@@ -103,7 +103,9 @@ def main(directory):
 
     from unittest.mock import patch
 
-    from native_windows.install import initial, run_provision
+    from native_windows import credentials
+    from native_windows.initial_resume import resume
+    from native_windows.install import run_provision
     from native_windows.package import UnsafeOperation, verify
     from native_windows.windows import SERVICES, exists, native, protect
 
@@ -114,31 +116,67 @@ def main(directory):
         protect(folder)
         native(["icacls.exe", folder, "/setowner", "*S-1-5-32-544"])
         native(["icacls.exe", folder, "/grant:r", "*S-1-5-32-545:(OI)(CI)RX"])
-    shutil.copytree(directory / "package-1.0.0", legacy)
+    shutil.copytree(directory / "legacy-package-1.0.0", legacy)
     old_policy = directory / "policy.json"
     request = {
         "username": "synthetic-ci-admin", "password": "Synthetic-only-validation-390127!",
         "synthetic": True, "recovery_key": str(key), "recovery_password": phrase,
+        "confirmed": True,
     }
-
-    def fail_provision(release, request, *, root=None):
-        if root is not None:
-            # Reproduce the old form/provisioning mismatch in the CI fixture.
-            request = {**request, "password": "12345678901234567890"}
-        run_provision(release, request, root=root)
-
-    with patch("native_windows.install.run_provision", side_effect=fail_provision):
-        try:
-            initial(root, legacy / "payload", verify(legacy, old_policy), request, old_policy)
-        except UnsafeOperation as error:
-            assert "account-provisioning" in str(error)
-        else:
-            raise AssertionError("Expected an interrupted first installation")
+    legacy_fixture = """
+import json, sys
+from pathlib import Path
+from unittest.mock import patch
+from native_windows.install import initial, run_provision
+from native_windows.package import UnsafeOperation, verify
+root, package, policy = map(Path, sys.argv[1:])
+def interrupt(release, request, *, root=None):
+    if root is not None:
+        request = {**request, "password": "12345678901234567890"}
+    return run_provision(release, request, root=root)
+with patch("native_windows.install.run_provision", side_effect=interrupt):
+    try:
+        initial(root, package / "payload", verify(package, policy), json.load(sys.stdin), policy)
+    except UnsafeOperation as error:
+        assert "account-provisioning" in str(error)
+    else:
+        raise AssertionError("Expected first installation interruption")
+"""
+    run(
+        [legacy / "payload/python/python.exe", "-B", "-c", legacy_fixture, root, legacy, old_policy],
+        cwd=legacy / "payload/app", input=json.dumps(request), text=True,
+    )
     journal = root / "maintenance.json"
     assert json.loads(journal.read_text()) == {"failed": True, "phase": "account-provisioning", "version": "1.0.0"}
     original = json.loads((root / "installation.json").read_text())
     vault = root / "secrets/backup-vault.dpapi"
     preserved = {path: path.read_bytes() for path in (vault, root / "recovery-public.pem", key)}
+    assert credentials.legacy_present(root)
+    incoming = legacy.with_name("1.0.0-attempt-4b191bb81a514eab8ef65c11ac0a2ce6")
+    shutil.copytree(directory / "package-1.0.0", incoming)
+    manifest = verify(incoming, old_policy)
+    sealed = None
+
+    def stop_after_rotation(release, request, *, root=None):
+        if root is None:
+            return run_provision(release, request)
+        raise UnsafeOperation("Synthetic interruption after credentials were committed")
+
+    with patch("native_windows.initial_resume.run_provision", side_effect=stop_after_rotation):
+        for _ in range(2):
+            try:
+                resume(root, incoming / "payload", manifest, request, old_policy)
+            except UnsafeOperation as error:
+                assert str(error) == "Synthetic interruption after credentials were committed"
+            else:
+                raise AssertionError("Expected interruption after rotation")
+            credentials.require_clean(root)
+            record = json.loads((root / "installation.json").read_text())
+            assert record == original
+            current = {kind: credentials.path_for(root, kind).read_bytes() for kind in credentials.ROLES}
+            assert sealed is None or current == sealed
+            sealed = current
+    log("::notice::Legacy first install: two interruptions after DPAPI commit, prior binary still registered")
     with sample_memory("first installation resume"):
         install("1.0.0", target=program, resume=True)
     assert not journal.exists()
@@ -391,7 +429,10 @@ def main(directory):
     assert (damaged / "host/GVA.Native.exe").read_bytes() == b"corrupt synthetic program file"
     health_http(root)
     # SQL roles are isolated; web cannot alter users' installation roles or enroll devices.
-    app = json.loads((root / "secrets/app.json").read_text())
+    from native_windows.credentials import read
+
+    app = read(root, "app")
+    assert not any((root / f"secrets/{role}.json").exists() for role in ("app", "owner"))
     import psycopg
 
     with psycopg.connect(
@@ -490,6 +531,11 @@ def main(directory):
     interrupted = root.parent / outcome["previous_preserved"]
     assert (interrupted / "maintenance.json").is_file()
     assert (interrupted / "cluster/PG_VERSION").is_file()
+    from tests.native_windows.credentials_probe import prove_service_acl
+
+    prove_service_acl(root, archived=interrupted)
+    assert view["producer"]["status"] == "verified"
+    assert (interrupted / "signing/signing.pem").read_bytes() == key_before
     encrypted = interrupted / "backups" / encrypted.name
     health_http(root)
     with connection(root) as conn:
@@ -505,8 +551,11 @@ def main(directory):
     # the same volume; preserve the original test cluster without copying/deleting.
     import uuid
 
-    preserved = root.with_name(root.name + "-preserved-" + uuid.uuid4().hex)
-    root.rename(preserved)
+    from native_windows.recovery_wizard import archive_installation
+
+    archive_id = uuid.uuid4().hex
+    preserved = root.with_name(root.name + "-Preserved-" + archive_id)
+    archive_installation(root, preserved, root.with_name(root.name + "-RecoveryControl"), archive_id, "preserved")
     recovery_request = directory / "recovery-request.json"
     recovery_request.write_text(
         json.dumps(

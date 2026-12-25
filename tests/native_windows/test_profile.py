@@ -26,28 +26,21 @@ class NativeProfileTests(TestCase):
             "db_port": 55432,
         }
         (self.root / "installation.json").write_text(json.dumps(self.state))
-        for role in ("owner", "app"):
-            (self.root / f"secrets/{role}.json").write_text(
-                json.dumps(
-                    {
-                        "username": role,
-                        "password": "synthetic-not-a-credential",
-                        "django_key": "synthetic-not-a-secret",
-                    }
-                )
-            )
-
     def profile(self, **changes):
-        with patch.dict(
-            os.environ,
-            {
-                "APP_ENV": "windows-native",
-                "GVA_DATA_ROOT": str(self.root),
-                "GVA_MAINTENANCE": "0",
-                **changes,
-            },
+        def read(root, role):
+            self.assertEqual(root, self.root)
+            return {"username": role, "password": "synthetic-password", "django_key": "synthetic-key"}
+
+        with (
+            patch("native_windows.credentials.read", side_effect=read),
+            patch.dict(os.environ, {
+                "APP_ENV": "windows-native", "GVA_DATA_ROOT": str(self.root),
+                "GVA_MAINTENANCE": "0", **changes,
+            }),
         ):
-            return runpy.run_module("config.windows_native")
+            profile = runpy.run_module("config.windows_native")
+            self.assertNotIn("DJANGO_SECRET_KEY", os.environ)
+            return profile
 
     def test_explicit_profile_and_new_native_database_marker_only(self):
         with self.assertRaises(ImproperlyConfigured):

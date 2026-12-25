@@ -77,7 +77,6 @@ def main():
     )
     parser.add_argument("--package")
     parser.add_argument("--trust")
-    parser.add_argument("--request")
     parser.add_argument("--request-stdin", action="store_true")
     parser.add_argument("--kind")
     parser.add_argument("--stop-file")
@@ -118,7 +117,7 @@ def main():
 
         trust = Path(args.trust)
         manifest = verify(args.package, trust)
-        if os.environ.get("GVA_NATIVE_CHANNEL") != "synthetic" or manifest["channel"] != "synthetic" or manifest["version"] != "1.0.0" or not args.request_stdin or args.request:
+        if os.environ.get("GVA_NATIVE_CHANNEL") != "synthetic" or manifest["channel"] != "synthetic" or manifest["version"] != "1.0.0" or not args.request_stdin:
             raise UnsafeOperation("Quarentena disponível apenas no instalador sintético 1.0.0 autorizado.")
         raw = sys.stdin.buffer.read(16385)
         if len(raw) > 16384:
@@ -162,16 +161,9 @@ def main():
             return
         release = Path(args.package) / "payload"
     request = {}
-    if args.request:
-        # GUI writes only an ACL-restricted temporary file, removed even on failure.
-        request_path = Path(args.request)
-        try:
-            request = json.loads(request_path.read_text(encoding="utf-8-sig"))
-        finally:
-            request_path.unlink(missing_ok=True)
     if args.request_stdin:
         raw = sys.stdin.buffer.read(1024 * 1024 + 1)
-        if args.request or len(raw) > 1024 * 1024:
+        if len(raw) > 1024 * 1024:
             raise UnsafeOperation("Pedido de manutenção inválido.")
         request = json.loads(raw)
     if args.action in ("backup-status", "backup-configure"):
@@ -192,7 +184,7 @@ def main():
         from .recovery_wizard import preview, restore
 
         result = (
-            preview(root, release, manifest, request)
+            preview(root, release, manifest, request, trust_path)
             if args.action == "recovery-preview"
             else restore(root, release, manifest, request, trust_path)
         )
@@ -224,7 +216,7 @@ def main():
     elif args.action == "recover":
         from .recover import recover
 
-        recover(root, release, manifest, request)
+        recover(root, release, manifest, request, trust_path)
     elif args.action == "backup":
         from .maintenance import backup
         from .state import exclusive
