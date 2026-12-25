@@ -75,6 +75,10 @@ def service(root, kind, stop_file):
     permitted = permit.is_file() and permit.read_text() == state["release"]
     if kind != "postgres" and (root / "maintenance.json").exists() and not permitted:
         raise UnsafeOperation("Arranque bloqueado por manutenção incompleta.")
+    if kind != "postgres":
+        from .credentials import require_clean
+
+        require_clean(root)
     ready_file = Path(str(stop_file) + ".ready")
     if kind == "postgres":
         # PostgreSQL owns WAL and crash recovery. Never use fsync=off or immediate shutdown.
@@ -82,41 +86,40 @@ def service(root, kind, stop_file):
 
         pg = release / "postgres/bin/pg_ctl.exe"
         if not (root / "cluster/PG_VERSION").is_file():
-            bootstrap = root / "runtime/postgres/bootstrap-password"
+            from .credentials import BOOTSTRAP, path_for, read
+
+            bootstrap = path_for(root, BOOTSTRAP)
             if not bootstrap.is_file() or any((root / "cluster").iterdir()):
                 raise UnsafeOperation(
                     "Cluster ausente/incompleto: inicialização automática recusada."
                 )
-            try:
-                if Path(stop_file).exists():
-                    raise UnsafeOperation("Arranque cancelado; preserve o cluster e o diário.")
-                command(
-                    root,
-                    release,
-                    "initdb",
-                    [
-                        "-D",
-                        str(root / "cluster"),
-                        "--username=gva_cluster",
-                        "--encoding=UTF8",
-                        "--locale-provider=builtin",
-                        "--builtin-locale=C.UTF-8",
-                        "--auth=scram-sha-256",
-                        "--pwfile",
-                        str(bootstrap),
-                    ],
-                    timeout=120,
-                    bootstrap=True,
-                )
-                (root / "cluster/postgresql.conf").write_text(
-                    f"listen_addresses = '127.0.0.1'\nport = {state['db_port']}\nfsync = on\nsynchronous_commit = on\nfull_page_writes = on\npassword_encryption = 'scram-sha-256'\ntimezone = 'UTC'\n",
-                    encoding="ascii",
-                )
-                (root / "cluster/pg_hba.conf").write_text(
-                    "host all all 127.0.0.1/32 scram-sha-256\n", encoding="ascii"
-                )
-            finally:
-                bootstrap.unlink(missing_ok=True)
+            if Path(stop_file).exists():
+                raise UnsafeOperation("Arranque cancelado; preserve o cluster e o diário.")
+            command(
+                root,
+                release,
+                "initdb",
+                [
+                    "-D",
+                    str(root / "cluster"),
+                    "--username=gva_cluster",
+                    "--encoding=UTF8",
+                    "--locale-provider=builtin",
+                    "--builtin-locale=C.UTF-8",
+                    "--auth=scram-sha-256",
+                    "--pwprompt",
+                ],
+                timeout=120,
+                bootstrap=True,
+                input_data=(read(root, BOOTSTRAP) + "\n").encode("ascii") * 2,
+            )
+            (root / "cluster/postgresql.conf").write_text(
+                f"listen_addresses = '127.0.0.1'\nport = {state['db_port']}\nfsync = on\nsynchronous_commit = on\nfull_page_writes = on\npassword_encryption = 'scram-sha-256'\ntimezone = 'UTC'\n",
+                encoding="ascii",
+            )
+            (root / "cluster/pg_hba.conf").write_text(
+                "host all all 127.0.0.1/32 scram-sha-256\n", encoding="ascii"
+            )
         if Path(stop_file).exists():
             raise UnsafeOperation("Arranque cancelado; preserve o cluster e o diário.")
         command(

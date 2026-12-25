@@ -5,6 +5,7 @@ import json
 import uuid
 from pathlib import Path
 
+from . import credentials
 from .backup_vault import load, recovery_material
 from .install import health_http, run_provision, wait_database
 from .maintenance import connection, evidence
@@ -81,7 +82,7 @@ def verify_empty_database(root, state):
     pid_file = root / "cluster/postmaster.pid"
     refuse_reparse(pid_file)
     pid, data_directory, started, port, *_ = pid_file.read_text().splitlines()
-    with connection(root) as conn:
+    with connection(root, legacy=credentials.legacy_present(root)) as conn:
         database, owner, pg_started, pg_port = conn.execute(
             "SELECT current_database(), current_user, extract(epoch from pg_postmaster_start_time()), inet_server_port()"
         ).fetchone()
@@ -137,6 +138,8 @@ def resume(root, release, manifest, request, trust_path):
         "cluster/PG_VERSION",
         "secrets/owner.json",
         "secrets/app.json",
+        "secrets/owner.dpapi",
+        "secrets/app.dpapi",
         "secrets/recovery-envelope.json",
     ):
         refuse_reparse(root / name)
@@ -198,7 +201,7 @@ def resume(root, release, manifest, request, trust_path):
         try:
             native(["sc.exe", "config", SERVICES["postgres"], "start=", "demand"])
             native(["sc.exe", "start", SERVICES["postgres"]])
-            wait_database(root)
+            wait_database(root, legacy=credentials.legacy_present(root))
             manage(
                 root,
                 "shell",
@@ -206,6 +209,10 @@ def resume(root, release, manifest, request, trust_path):
                 "from native_windows.schema import assert_current; assert_current()",
             )
             verify_empty_database(root, state)
+            if credentials.legacy_present(root):
+                from .credential_migration import rotate
+
+                rotate(root, digest(release.parent / "package.json"))
             run_provision(release, {**request, "synthetic": True}, root=root)
             # Provisioning is atomic. If it has committed and anything below is
             # interrupted, the guarded state deliberately requires assistance.

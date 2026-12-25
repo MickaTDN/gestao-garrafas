@@ -170,7 +170,6 @@ def setup(root, request):
             (root / "runtime", "RX"),
             (root / "secrets", "RX"),
             (root / "installation.json", "R"),
-            (root / "secrets/app.json", "R"),
             (root / "signing", "RX"),
             (root / "signing/signing.pem", "R"),
             (root / "signing/pending-reception.pem", "R"),

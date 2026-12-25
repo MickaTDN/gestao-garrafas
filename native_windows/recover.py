@@ -1,19 +1,29 @@
 """Recovery ONLY into a new installation, using the matching code package."""
 
 import json
-import tempfile
 from pathlib import Path
 
+from . import credentials
 from .crypto_backup import decrypt
+from .encrypted_spool import EncryptedSpool
 from .install import create_cluster, prepare_acl
-from .maintenance import evidence, extract_verified, grants, matching_evidence, pg_tool
+from .maintenance import (
+    backup_member,
+    evidence,
+    grants,
+    matching_evidence,
+    open_archive,
+    pg_tool,
+    restore_material,
+    verify_archive,
+)
 from .package import UnsafeOperation, digest, refuse_reparse
 from .runtime import read_state
 from .state import write_json
 from .windows import administrator, configure, protect
 
 
-def recover(root, release, manifest, request):
+def recover(root, release, manifest, request, trust_path):
     administrator()
     root = Path(root)
     refuse_reparse(root)
@@ -25,8 +35,7 @@ def recover(root, release, manifest, request):
     root.mkdir(parents=True, exist_ok=True)
     protect(root)
     write_json(root / "maintenance.json", {"phase": "recovery-started"})
-    with tempfile.TemporaryDirectory(dir=root, prefix=".restore-") as temp:
-        plain = Path(temp) / "archive.tar"
+    with EncryptedSpool(root) as plain:
         pem = Path(request["recovery_key"]).read_bytes()
         phrase = request["recovery_password"]
         metadata = decrypt(
@@ -43,11 +52,13 @@ def recover(root, release, manifest, request):
             raise UnsafeOperation(
                 "Recupere primeiro com a versão exata do backup; atualize apenas depois da validação."
             )
-        data = Path(temp) / "extracted"
-        saved = extract_verified(plain, data)
+        saved = verify_archive(plain)
         if metadata["instance"] != saved["instance"]:
             raise UnsafeOperation("Identidade do backup inconsistente.")
-        state = json.loads((data / "installation.json").read_text())
+        with open_archive(plain) as data:
+            django_key = credentials.portable_key(data, pem, phrase)
+            with backup_member(data, "installation.json") as stream:
+                state = json.load(stream)
         if (
             state["database"] not in ("gva_native", "gva_native_synthetic")
             or state["postgres_major"] != 17
@@ -59,19 +70,10 @@ def recover(root, release, manifest, request):
             raise UnsafeOperation("A recuperação exige máquina/VM isolada sem estes serviços.")
         free_port(state["db_port"])
         free_port(state["http_port"])
-        import shutil
-
-        for name in ("secrets", "signing", "tls"):
-            if (data / name).exists():
-                shutil.copytree(data / name, root / name, ignore=shutil.ignore_patterns("backup-vault.dpapi"))
-        for name in (
-            "recovery-public.pem",
-            "package-policy.json",
-            "backup-policy.json",
-            "publisher.json",
-        ):
-            if (data / name).exists():
-                shutil.copyfile(data / name, root / name)
+        with open_archive(plain) as data:
+            restore_material(data, root)
+        (root / "secrets").mkdir(exist_ok=True)
+        (root / "package-policy.json").write_bytes(Path(trust_path).read_bytes())
         publisher = root / "publisher.json"
         if publisher.is_file():
             config = json.loads(publisher.read_text())
@@ -82,8 +84,9 @@ def recover(root, release, manifest, request):
         write_json(root / "installation.json", state)
         configure(root, release, create=True)
         prepare_acl(root)
+        credentials.initialize(root, django_key)
         create_cluster(root)
-        with (data / "database.dump").open("rb") as dump:
+        with open_archive(plain) as data, backup_member(data, "database.dump") as dump:
             pg_tool(root, "pg_restore", state["database"], stdin=dump)
         from .maintenance import connection
 

@@ -83,7 +83,7 @@ class RecoveryWizardTests(TestCase):
             @contextmanager
             def prepared(*args):
                 journal_hash = self.summary.get("journal")
-                yield self.data, self.saved, self.old, self.summary, self.release, self.manifest, (b"dummy", "dummy", None), journal_hash
+                yield self.data, self.saved, self.old, self.summary, self.release, self.manifest, (b"dummy", "dummy", None, "synthetic", None), journal_hash
 
             stack.enter_context(patch("native_windows.recovery_wizard.prepared", prepared))
             calls = {}
@@ -108,6 +108,7 @@ class RecoveryWizardTests(TestCase):
             ):
                 calls[name] = stack.enter_context(patch("native_windows.recovery_wizard." + name))
             stack.enter_context(patch("native_windows.maintenance.validate_material"))
+            stack.enter_context(patch("native_windows.credentials.initialize"))
             calls["bind_recovered"] = stack.enter_context(patch("native_windows.backup_vault.bind_recovered"))
             stack.enter_context(patch("native_windows.recovery_wizard.exists", return_value=True))
             stack.enter_context(

@@ -420,9 +420,11 @@ def inputs(root, request, trust):
                 "secrets/backup-vault.dpapi",
                 "recovery-public.pem",
                 "secrets/recovery-envelope.json",
-                "secrets/owner.json",
-                "secrets/app.json",
             )
+        )
+        or not any(
+            all((root / "secrets" / (role + suffix)).is_file() for role in ("owner", "app"))
+            for suffix in (".dpapi", ".json")
         )
         or {entry.name for entry in program.iterdir()} != {"releases"}
         or any(
@@ -595,11 +597,11 @@ def preview(root, request, trust):
     return {**summary, "token": fingerprint([summary, request["ddn"]])}
 
 
-def durable_move(source, target):
-    # Same volume, no replacement. Wait for the filesystem move to finish.
+def durable_move(source, target, *, replace=False):
+    # Same volume. Wait for the filesystem move to finish.
     if not ctypes.windll.kernel32.MoveFileExW(
-        str(source), str(target), 8
-    ):  # MOVEFILE_WRITE_THROUGH
+        str(source), str(target), 8 | int(replace)
+    ):  # MOVEFILE_WRITE_THROUGH | optional MOVEFILE_REPLACE_EXISTING
         raise UnsafeOperation(
             "Não foi possível efetuar a mudança de pasta sem substituir outro destino."
         )

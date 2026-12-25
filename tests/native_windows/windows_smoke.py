@@ -391,7 +391,10 @@ def main(directory):
     assert (damaged / "host/GVA.Native.exe").read_bytes() == b"corrupt synthetic program file"
     health_http(root)
     # SQL roles are isolated; web cannot alter users' installation roles or enroll devices.
-    app = json.loads((root / "secrets/app.json").read_text())
+    from native_windows.credentials import read
+
+    app = read(root, "app")
+    assert not any((root / f"secrets/{role}.json").exists() for role in ("app", "owner"))
     import psycopg
 
     with psycopg.connect(

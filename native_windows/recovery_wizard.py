@@ -9,13 +9,26 @@ import json
 import shutil
 import tempfile
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import credentials
 from .crypto_backup import LIMIT, decrypt
+from .encrypted_spool import EncryptedSpool
 from .install import create_cluster, health_http, prepare_acl, wait_database
-from .maintenance import connection, evidence, extract_verified, grants, matching_evidence, pg_tool
+from .maintenance import (
+    backup_member,
+    connection,
+    evidence,
+    grants,
+    has_backup_member,
+    matching_evidence,
+    open_archive,
+    pg_tool,
+    restore_material,
+    verify_archive,
+)
 from .package import UnsafeOperation, digest, refuse_reparse, verify, version
 from .portable import header, matching_key, material
 from .runtime import manage, read_state
@@ -37,7 +50,8 @@ from .windows import (
 
 
 def validate_snapshot(data, metadata, saved, manifest):
-    state = json.loads((data / "installation.json").read_text())
+    with backup_member(data, "installation.json") as stream:
+        state = json.load(stream)
     for field in ("instance", "version", "channel", "package_sha256"):
         if metadata.get(field) != saved.get(field) or saved.get(field) != state.get(field):
             raise UnsafeOperation("Identidade ou versão inconsistente no backup.")
@@ -68,14 +82,6 @@ def validate_snapshot(data, metadata, saved, manifest):
             raise UnsafeOperation("Porta inválida no backup.")
     if state["db_port"] == state["http_port"]:
         raise UnsafeOperation("Portas incompatíveis no backup.")
-    for name, user in (("owner", "gva_owner"), ("app", "gva_web")):
-        value = json.loads((data / f"secrets/{name}.json").read_text())
-        if (
-            value.get("username") != user
-            or not value.get("password")
-            or not value.get("django_key")
-        ):
-            raise UnsafeOperation("Credenciais internas incompletas no backup.")
     required = (
         "recovery-public.pem",
         "package-policy.json",
@@ -83,7 +89,7 @@ def validate_snapshot(data, metadata, saved, manifest):
         "signing/signing.pem",
         "signing/origin.vatrust.json",
     )
-    if any(not (data / name).is_file() for name in required):
+    if any(not has_backup_member(data, name) for name in required):
         raise UnsafeOperation("Faltam configurações ou chaves necessárias à recuperação.")
     return state
 
@@ -96,7 +102,7 @@ def interrupted_update(root):
     record = json.loads(journal.read_text(encoding="utf-8"))
     if record.get("schema") not in (1, 2) or record.get("phase") not in {
         "prepared", "services-disabled", "services-stopped", "backup-restored-and-verified",
-        "migration-started", "migrated", "health-verified", "completed",
+        "credentials-migrating", "migration-started", "migrated", "health-verified", "completed",
     } or not record.get("from") or not record.get("to"):
         raise UnsafeOperation("Operação interrompida sem prova de recuperação segura. Preserve os dados e contacte a informática.")
     return record
@@ -150,8 +156,37 @@ def matching_package(root, release, manifest, metadata):
     )
 
 
+def authorize_backup_package(root, release, manifest, metadata, request, trust_path, interrupted):
+    expected = metadata["package_sha256"]
+    if expected == digest(release.parent / "package.json"):
+        return release, manifest
+    candidate = request.get("source_package")
+    if candidate:
+        package = Path(candidate)
+        refuse_reparse(package)
+        if not package.is_absolute() or package.name != "package.json" or trust_path is None:
+            raise UnsafeOperation("Selecione o manifesto assinado do pacote original.")
+        source = verify(package.parent, trust_path)
+        if digest(package) != expected or source["version"] != metadata["version"]:
+            raise UnsafeOperation("O pacote original não corresponde ao backup.")
+        if source["channel"] != manifest["channel"]:
+            raise UnsafeOperation("O canal do pacote original não corresponde ao destino.")
+        # Import using the newly verified code, at the same schema/version.
+        return release, manifest
+    if interrupted:
+        original, original_manifest = matching_package(root, release, manifest, metadata)
+        if metadata["version"] == manifest["version"]:
+            return release, manifest
+        if "app/native_windows/credentials.py" in original_manifest["files"]:
+            return original, original_manifest
+    raise UnsafeOperation(
+        "Use o instalador exato que criou esta cópia ou selecione o manifesto original assinado "
+        "num instalador atualizado da mesma versão e autoridade. Instalação preservada."
+    )
+
+
 @contextmanager
-def prepared(root, release, manifest, request):
+def prepared(root, release, manifest, request, trust_path=None):
     """Authenticate and validate in a private disposable workspace, before stopping services."""
     root, release = Path(root), Path(release)
     refuse_reparse(root)
@@ -175,7 +210,8 @@ def prepared(root, release, manifest, request):
         )
     if not interrupted and (root == archive or root in archive.parents):
         raise UnsafeOperation("Selecione a cópia externa, fora da instalação a recuperar.")
-    with tempfile.TemporaryDirectory(prefix="gva-recovery-") as temporary:
+    with ExitStack() as stack:
+        temporary = stack.enter_context(tempfile.TemporaryDirectory(prefix="gva-recovery-"))
         temp = Path(temporary)
         refuse_reparse(temp)
         protect(temp)
@@ -185,11 +221,11 @@ def prepared(root, release, manifest, request):
         backup_hash = digest(frozen)
         if expected_hash is not None and backup_hash != expected_hash:
             raise UnsafeOperation("A cópia não corresponde ao recibo da atualização.")
-        plain = temp / "archive.tar"
+        plain = stack.enter_context(EncryptedSpool(temp))
         pem, phrase = material(request, manifest["channel"], frozen)
         metadata = decrypt(frozen, plain, pem, phrase)
-        data = temp / "data"
-        saved = extract_verified(plain, data)
+        saved = verify_archive(plain)
+        data = stack.enter_context(open_archive(plain))
         if interrupted:
             previous = read_state(root)
             package_hash = interrupted.get("package_sha256") or (
@@ -201,18 +237,22 @@ def prepared(root, release, manifest, request):
                 or not package_hash or metadata.get("package_sha256") != package_hash
             ):
                 raise UnsafeOperation("A cópia não corresponde à identidade e versão anteriores à atualização.")
-            release, manifest = matching_package(root, release, manifest, metadata)
+        # Check version compatibility before expensive package verification for
+        # an ordinary cross-version refusal. Interrupted maintenance also admits
+        # the authenticated pre-update signed build when it supports sealed roles.
+        if not interrupted or request.get("source_package"):
+            validate_snapshot(data, metadata, saved, manifest)
+        release, manifest = authorize_backup_package(
+            root, release, manifest, metadata, request, trust_path, interrupted,
+        )
         state = validate_snapshot(data, metadata, saved, manifest)
-        if state["package_sha256"] != digest(release.parent / "package.json"):
-            raise UnsafeOperation(
-                "Use o instalador exato que criou esta cópia. Recupere com essa versão e só depois atualize. Instalação preservada."
-            )
         recovery_envelope = header(frozen).get("recovery")
-        matching_key(pem, phrase, (data / "recovery-public.pem").read_bytes())
+        with backup_member(data, "recovery-public.pem") as public:
+            matching_key(pem, phrase, public.read(32769))
+        django_key = credentials.portable_key(data, pem, phrase)
         portable_password = None
         if recovery_envelope:
             # Header was authenticated by decrypt_backup; preserve unattended portability.
-            write_json(data / "secrets/recovery-envelope.json", recovery_envelope)
             if not any(request.get(key) for key in ("demo_kit", "recovery_key", "recovery_private_b64")):
                 portable_password = request["credential"]
         current = (
@@ -249,12 +289,12 @@ def prepared(root, release, manifest, request):
             "network": "disabled-pending-destination-approval",
             "android_local_preferences": "not-in-server-backup",
         }
-        yield data, saved, state, summary, release, manifest, (pem, phrase, portable_password), journal_hash
+        yield data, saved, state, summary, release, manifest, (pem, phrase, portable_password, django_key, recovery_envelope), journal_hash
 
 
-def preview(root, release, manifest, request):
+def preview(root, release, manifest, request, trust_path=None):
     administrator()
-    with prepared(root, release, manifest, request) as (_, _, _, summary, *_):
+    with prepared(root, release, manifest, request, trust_path) as (_, _, _, summary, *_):
         return summary
 
 
@@ -270,7 +310,7 @@ def restore(root, release, manifest, request, trust_path):
     pending = control / "pending.json"
     with (
         exclusive(control),
-        prepared(root, release, manifest, request) as (
+        prepared(root, release, manifest, request, trust_path) as (
             data, saved, source, summary, release, manifest, credential, journal_hash
         ),
     ):
@@ -305,7 +345,10 @@ def restore(root, release, manifest, request, trust_path):
             )
         if (
             shutil.disk_usage(root.parent).free
-            < 3 * (data / "database.dump").stat().st_size + 512 * 1024**2
+            < 3 * (
+                data.getmember("database.dump").size
+                if hasattr(data, "getmember") else (data / "database.dump").stat().st_size
+            ) + 512 * 1024**2
         ):
             raise UnsafeOperation(
                 "Espaço insuficiente para preservar a instalação anterior e criar um cluster novo."
@@ -351,12 +394,11 @@ def restore(root, release, manifest, request, trust_path):
 
             mark("recovery-new-cluster")
             owns_journal = True
-            for name in ("secrets", "signing", "tls", "runtime/web/documents"):
-                if (data / name).is_dir():
-                    shutil.copytree(data / name, root / name, ignore=shutil.ignore_patterns("backup-vault.dpapi"))
-            for name in ("recovery-public.pem", "backup-policy.json", "publisher.json"):
-                if (data / name).is_file():
-                    shutil.copyfile(data / name, root / name)
+            restore_material(data, root)
+            pem, phrase, portable_password, django_key, recovery_envelope = credential
+            (root / "secrets").mkdir(exist_ok=True)
+            if recovery_envelope:
+                write_json(root / "secrets/recovery-envelope.json", recovery_envelope)
             # A recovered archive cannot appoint its own executable signing authority.
             (root / "package-policy.json").write_bytes(trusted_policy)
             config = json.loads((root / "backup-policy.json").read_text())
@@ -382,9 +424,10 @@ def restore(root, release, manifest, request, trust_path):
             write_json(root / "installation.json", state)
             configure(root, release, create=not registered)
             prepare_acl(root)
+            credentials.initialize(root, django_key)
             create_cluster(root)
             mark("recovery-database")
-            with (data / "database.dump").open("rb") as dump:
+            with backup_member(data, "database.dump") as dump:
                 pg_tool(root, "pg_restore", state["database"], stdin=dump)
             with connection(root) as conn:
                 if not matching_evidence(evidence(conn), saved["evidence"]):
@@ -406,7 +449,6 @@ def restore(root, release, manifest, request, trust_path):
             mark("recovery-vault")
             from .backup_vault import bind_recovered
 
-            pem, phrase, portable_password = credential
             try:
                 bind_recovered(root, state["instance"], pem, phrase, portable_password=portable_password)
             except Exception as error:
@@ -452,7 +494,10 @@ def restore(root, release, manifest, request, trust_path):
                 disable_all()
                 stop_all()
                 record.update(failed=True, category=type(error).__name__)
-                if old_moved and not journal_hash and not vault_failed:
+                if (
+                    old_moved and not journal_hash and not vault_failed
+                    and not credentials.legacy_present(preserved)
+                ):
                     if root.exists():
                         write_json(root / "maintenance.json", record)
                         root.rename(failed)

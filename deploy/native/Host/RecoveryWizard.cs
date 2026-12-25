@@ -65,6 +65,12 @@ internal static class RecoveryWizard
         var chooseKit = new Button { Text = "Escolher kit antigo…", Width = 220 };
         chooseKit.Click += (_, _) => { using var d = new OpenFileDialog { Filter = "Kit de demonstração|*.gvademo|Chave original de recuperação|*.pem" }; if (d.ShowDialog(form) == DialogResult.OK) kit.Text = d.FileName; }; flow.Controls.Add(chooseKit);
         var oldCode = recovering ? null : Field("Código do kit / frase da chave original (apenas primeira exportação)", true);
+        TextBox? legacyPackage = recovering ? Field("Manifesto assinado do pacote original (apenas se usar outra compilação da mesma versão)") : null;
+        if (legacyPackage != null) {
+            var choosePackage = new Button { Text = "Escolher manifesto original…", Width = 260 };
+            choosePackage.Click += (_, _) => { using var d = new OpenFileDialog { Filter = "Manifesto original|package.json" }; if (d.ShowDialog(form) == DialogResult.OK) legacyPackage.Text = d.FileName; };
+            flow.Controls.Add(choosePackage);
+        }
         var legacyControls = flow.Controls.Cast<Control>().Skip(legacyStart).ToArray();
         foreach (var control in legacyControls) control.Visible = false;
         compatibility.CheckedChanged += (_, _) => { foreach (var control in legacyControls) control.Visible = compatibility.Checked; };
@@ -76,6 +82,8 @@ internal static class RecoveryWizard
         button.Click += async (_, _) => {
             if (!recovering && !configured && (credential.Text.Length < 16 || credential.Text != confirm!.Text)) { MessageBox.Show(form, "Use pelo menos 16 caracteres e confirme a mesma frase. Guarde-a separadamente do computador."); return; }
             var request = new Dictionary<string, object?> { [recovering ? "archive" : "destination"] = archive.Text, [recovering ? "credential" : "portable_password"] = credential.Text };
+            if (legacyPackage != null && !string.IsNullOrWhiteSpace(legacyPackage.Text))
+                request["source_package"] = legacyPackage.Text;
             if (!string.IsNullOrWhiteSpace(kit.Text)) {
                 request[Path.GetExtension(kit.Text).Equals(".gvademo", StringComparison.OrdinalIgnoreCase) ? "demo_kit" : "recovery_key"] = kit.Text;
                 request["credential"] = recovering ? credential.Text : oldCode!.Text;

@@ -192,7 +192,7 @@ def main():
         from .recovery_wizard import preview, restore
 
         result = (
-            preview(root, release, manifest, request)
+            preview(root, release, manifest, request, trust_path)
             if args.action == "recovery-preview"
             else restore(root, release, manifest, request, trust_path)
         )
@@ -224,7 +224,7 @@ def main():
     elif args.action == "recover":
         from .recover import recover
 
-        recover(root, release, manifest, request)
+        recover(root, release, manifest, request, trust_path)
     elif args.action == "backup":
         from .maintenance import backup
         from .state import exclusive

@@ -139,6 +139,15 @@ static class Program
                 value.TryGetProperty("failed", out var failed) && failed.ValueKind == JsonValueKind.True;
         }
     }
+    static bool CanResumeCredentials(string manifest)
+    {
+        if (!Installed || !Interrupted) return false;
+        using var document = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(Root, "maintenance.json")));
+        var value = document.RootElement;
+        return value.TryGetProperty("phase", out var phase) && phase.GetString() == "credentials-migrating" &&
+            value.TryGetProperty("target_sha256", out var hash) &&
+            hash.GetString() == Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(manifest))).ToLowerInvariant();
+    }
     static bool Repair(JsonElement package, string path) => Installed &&
         State.GetProperty("version").GetString() == package.GetProperty("version").GetString() &&
         State.GetProperty("package_sha256").GetString() == Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))).ToLowerInvariant();
@@ -206,7 +215,7 @@ static class Program
                 } finally { CryptographicOperations.ZeroMemory(clear); }
             } catch { throw new InstallerError(10); }
         }
-        else if (Interrupted && !initialResume) throw new InstallerError(12);
+        else if (Interrupted && !initialResume && !CanResumeCredentials(manifestPath)) throw new InstallerError(12);
         string? fixedPath = Installed ? ProgramTarget.Installed(State, Channel) : ProgramTarget.Pending(Channel);
         var staging = Path.GetDirectoryName(manifestPath)!;
         File.WriteAllText(Path.Combine(staging, "program-path.txt"), fixedPath ?? ProgramTarget.Default(Channel));
@@ -355,6 +364,10 @@ static class Program
             return Run(source, action, bundle, input);
         }
         if (CanResumeInitial) return ResumeInitial(release, package);
+        if (CanResumeCredentials(Path.Combine(package, "package.json"))) {
+            if (MessageBox.Show("Retomar a proteção das credenciais com o mesmo pacote? Os serviços ficam bloqueados até concluir.", "Retomar atualização", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return 1;
+            return AutomaticUpdate(release, package);
+        }
         if (Interrupted) {
             MessageBox.Show("Há manutenção interrompida. A recuperação preserva a instalação e exige uma cópia autenticada anterior à atualização.", "Recuperação assistida", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return RecoveryWizard.Show(release, true, package) ? 20 : 1;
