@@ -120,7 +120,15 @@ def approve_recovery(root, request):
     from .install import health_http, wait_database
     from .runtime import manage
     from .state import exclusive
-    from .windows import SERVICES, activate, disable_all, enable_autostart, native, service_state, stop_all
+    from .windows import (
+        SERVICES,
+        activate,
+        disable_all,
+        enable_autostart,
+        native,
+        service_state,
+        stop_all,
+    )
 
     root = Path(root)
     with exclusive(root):
