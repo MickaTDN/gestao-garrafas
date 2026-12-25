@@ -88,6 +88,7 @@ def rotate(root, binding):
         for kind in credentials.ROLES:
             _connect(root, credentials.read(root, kind)).close()
         return
+    stage = "validação dos caminhos"
     try:
         for name in credentials.LEGACY:
             refuse_reparse(root / "secrets" / name)
@@ -96,17 +97,21 @@ def rotate(root, binding):
         if os.path.lexists(bootstrap):
             raise UnsafeOperation("Foi encontrada uma credencial de bootstrap antiga. Preserve o estado para diagnóstico.")
         for kind in credentials.ROLES:
+            stage = "rotação PostgreSQL (" + kind + ")"
             _reconcile(root, saved["old"][kind], saved["target"][kind])
+        stage = "publicação das credenciais cifradas"
         for kind, value in saved["target"].items():
             credentials.write(root, kind, value)
             if credentials.read(root, kind) != value:
                 raise UnsafeOperation("Não foi possível verificar a credencial rodada.")
+        stage = "remoção dos ficheiros claros anteriores"
         for name in credentials.LEGACY:
             (root / "secrets" / name).unlink(missing_ok=True)
+        stage = "verificação final"
         for kind in credentials.ROLES:
             _connect(root, credentials.read(root, kind)).close()
         journal.unlink()
     except Exception:
         raise UnsafeOperation(
-            "Rotação por concluir. Os serviços ficam bloqueados. Repita com o mesmo pacote autenticado."
+            f"Rotação por concluir na etapa {stage}. Os serviços ficam bloqueados. Repita com o mesmo pacote autenticado."
         ) from None

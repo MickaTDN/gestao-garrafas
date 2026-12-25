@@ -70,10 +70,12 @@ def probe(directory):
     journal = root / "maintenance.json"
     started = time.monotonic()
     reconcile = migration._reconcile
+    injections = []
 
     def stop_after_owner(root, previous, future):
         reconcile(root, previous, future)
         if previous["username"] == "gva_owner":
+            injections.append("first-role-committed")
             raise RuntimeError("Synthetic interruption after committing owner rotation")
 
     with patch.object(migration, "_reconcile", side_effect=stop_after_owner):
@@ -93,6 +95,7 @@ def probe(directory):
     def stop_after_sealing(root, role, value):
         write(root, role, value)
         if role == "app":
+            injections.append("both-files-sealed")
             raise RuntimeError("Synthetic interruption after sealing both roles")
 
     with patch.object(credentials, "write", side_effect=stop_after_sealing):
@@ -102,6 +105,7 @@ def probe(directory):
             assert "Rotação por concluir" in str(error)
         else:
             raise AssertionError("Expected second injected interruption")
+    assert injections == ["first-role-committed", "both-files-sealed"]
     assert credentials.uses_sealed_roles(root) and credentials.legacy_present(root)
     assert all(service_state(name) == 1 for name in SERVICES.values())
     update(root, manifest, UpdateActions(root, target / "payload"))

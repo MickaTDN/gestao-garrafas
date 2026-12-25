@@ -160,7 +160,6 @@ def validate_material(root, *, legacy=False):
         raise UnsafeOperation(
             "Configuração/chaves incompletas. Backup e atualização recusados; não regenere a identidade Android."
         )
-    credentials.owner_for_backup(root, legacy=legacy)
     key = serialization.load_pem_private_key(
         (root / "signing/signing.pem").read_bytes(), password=None
     )
@@ -173,7 +172,7 @@ def validate_material(root, *, legacy=False):
     public = base64.urlsafe_b64encode(der).rstrip(b"=").decode()
     if not any(item["spki"] == public for item in trust["keys"]):
         raise UnsafeOperation("A confiança Android não corresponde à chave da instalação.")
-    with connection(root) as conn:
+    with connection(root, legacy=legacy) as conn:
         # Provisioning uses the same lock; never inspect a half-written pair.
         # The connection closes on exit, also releasing this session lock.
         conn.execute("SELECT pg_advisory_lock(73194622)")
