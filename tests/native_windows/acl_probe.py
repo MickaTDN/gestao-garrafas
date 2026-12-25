@@ -76,6 +76,28 @@ def main():
                 pass
             else:
                 raise AssertionError("Invalid secret was accepted: " + kind)
+        original = credentials.path_for(root, "app")
+        alias = original.with_name("probe-hardlink")
+        os.link(original, alias)
+        try:
+            credentials.read(root, "app")
+        except UnsafeOperation:
+            pass
+        else:
+            raise AssertionError("Hardlinked credential was accepted")
+        finally:
+            alias.unlink()
+        secret_parent = original.parent
+        windows.native(["icacls.exe", secret_parent, "/grant:r", "*S-1-5-32-545:W"])
+        try:
+            credentials.read(root, "app")
+        except UnsafeOperation:
+            pass
+        else:
+            raise AssertionError("Writable credential parent was accepted")
+        finally:
+            windows.native(["icacls.exe", secret_parent, "/remove:g", "*S-1-5-32-545"])
+        assert credentials.read(root, "app")["django_key"] == "synthetic-identity-for-acl-test"
         from native_windows.quarantine import durable_move, inventory, restore_archived_tree
         from native_windows.recovery_wizard import archive_installation
 

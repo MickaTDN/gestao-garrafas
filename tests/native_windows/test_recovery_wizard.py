@@ -111,7 +111,7 @@ class RecoveryWizardTests(TestCase):
                 calls[name] = stack.enter_context(patch("native_windows.quarantine." + name))
             calls["seal_archived_tree"] = stack.enter_context(patch("native_windows.quarantine.seal_archived_tree"))
             stack.enter_context(patch("native_windows.quarantine.inventory", return_value={}))
-            stack.enter_context(patch("native_windows.quarantine.durable_move", side_effect=lambda old, new: old.rename(new)))
+            stack.enter_context(patch("native_windows.quarantine.durable_move", side_effect=lambda old, new, replace=False: old.replace(new) if replace else old.rename(new)))
             stack.enter_context(patch("native_windows.maintenance.validate_material"))
             stack.enter_context(patch("native_windows.credentials.initialize"))
             calls["bind_recovered"] = stack.enter_context(patch("native_windows.backup_vault.bind_recovered"))
