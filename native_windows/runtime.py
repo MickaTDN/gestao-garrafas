@@ -36,13 +36,15 @@ def environment(root, *, owner=False):
     return env
 
 
-def manage(root, *arguments):
+def manage(root, *arguments, release=None):
     state = read_state(root)
-    release = Path(state["release"])
+    release = Path(release if release is not None else state["release"])
+    env = environment(root, owner=True)
+    env["PYTHONPATH"] = str(release / "app")
     try:
         subprocess.run(
             [str(release / "python/python.exe"), "-B", str(release / "app/manage.py"), *arguments],
-            env=environment(root, owner=True),
+            env=env,
             cwd=release / "app",
             check=True,
             timeout=600,

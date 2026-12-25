@@ -12,6 +12,17 @@ from .package import UnsafeOperation, refuse_reparse
 from .runtime import read_state
 
 
+def refuse_legacy_staging(root):
+    # A previous binary may have left decrypted scratch files after a crash.
+    # It is unsafe to guess ownership or delete unverified historic material.
+    backups = Path(root) / "backups"
+    refuse_reparse(backups)
+    if any(entry.name.startswith((".building-", ".verify-")) for entry in backups.iterdir()):
+        raise UnsafeOperation(
+            "Existem temporários antigos de cópia. Isole a instalação e peça à informática uma revisão antes da rotação."
+        )
+
+
 def _connect(root, value):
     conn = connection(root, credential=value)
     try:
@@ -64,6 +75,8 @@ def rotate(root, binding):
         if saved["binding"] != binding:
             raise UnsafeOperation("O diário cifrado pertence a outra manutenção. Preserve os dados.")
     elif credentials.legacy_present(root):
+        if (root / "backups").is_dir():
+            refuse_legacy_staging(root)
         if credentials.uses_sealed_roles(root):
             raise UnsafeOperation("Credenciais mistas sem diário cifrado. Preserve a instalação.")
         old = credentials.legacy_roles(root)

@@ -8,7 +8,6 @@ import os
 import shutil
 import subprocess
 import tarfile
-import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -554,17 +553,9 @@ class UpdateActions:
         free_port(self.old["db_port"])
         native(["sc.exe", "config", SERVICES["postgres"], "start=", "demand"])
         native(["sc.exe", "start", SERVICES["postgres"]])
-        from .windows import service_state
+        from .install import wait_postgres_service
 
-        for _ in range(120):
-            status = service_state(SERVICES["postgres"])
-            if status == 4:
-                break
-            if status in (None, 1):
-                raise UnsafeOperation("O PostgreSQL parou antes da rotação das credenciais.")
-            time.sleep(1)
-        else:
-            raise UnsafeOperation("O PostgreSQL não ficou pronto para rotação.")
+        wait_postgres_service()
         rotate(self.root, self.package_sha256)
 
     def disable(self):

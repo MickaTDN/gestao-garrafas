@@ -74,6 +74,7 @@ class RotationTests(TestCase):
 
             with (
                 patch.object(credentials, "administrator"),
+                patch.object(credentials, "_verify_acl"),
                 patch.object(credentials, "write", side_effect=write),
                 patch.object(credentials, "read", side_effect=lambda root, kind: persisted[kind]),
                 patch.object(credential_migration, "_connect"),
@@ -89,6 +90,7 @@ class RotationTests(TestCase):
                     credential_migration.rotate(root, "different")
             with (
                 patch.object(credentials, "administrator"),
+                patch.object(credentials, "_verify_acl"),
                 patch.object(credentials, "write", side_effect=write),
                 patch.object(credentials, "read", side_effect=lambda root, kind: persisted[kind]),
                 patch.object(credential_migration, "_connect"),

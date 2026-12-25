@@ -7,7 +7,7 @@ from pathlib import Path
 
 from . import credentials
 from .backup_vault import load, recovery_material
-from .install import health_http, run_provision, wait_database
+from .install import health_http, run_provision, wait_database, wait_postgres_service
 from .maintenance import connection, evidence
 from .package import UnsafeOperation, digest, refuse_reparse, verify
 from .portable import matching_key
@@ -201,18 +201,25 @@ def resume(root, release, manifest, request, trust_path):
         try:
             native(["sc.exe", "config", SERVICES["postgres"], "start=", "demand"])
             native(["sc.exe", "start", SERVICES["postgres"]])
-            wait_database(root, legacy=credentials.legacy_present(root))
-            manage(
-                root,
-                "shell",
-                "-c",
-                "from native_windows.schema import assert_current; assert_current()",
-            )
-            verify_empty_database(root, state)
-            if credentials.legacy_present(root):
+            pending_rotation = credentials.path_for(root, credentials.MIGRATION).exists()
+            if not pending_rotation:
+                wait_database(root, legacy=credentials.legacy_present(root))
+                manage(
+                    root, "shell", "-c",
+                    "from native_windows.schema import assert_current; assert_current()",
+                )
+                verify_empty_database(root, state)
+            if pending_rotation or credentials.legacy_present(root):
                 from .credential_migration import rotate
 
-                rotate(root, digest(release.parent / "package.json"))
+                wait_postgres_service()
+                rotate(root, "first-install:" + digest(release.parent / "package.json"))
+                manage(
+                    root, "shell", "-c",
+                    "from native_windows.schema import assert_current; assert_current()",
+                    release=release,
+                )
+                verify_empty_database(root, state)
             run_provision(release, {**request, "synthetic": True}, root=root)
             # Provisioning is atomic. If it has committed and anything below is
             # interrupted, the guarded state deliberately requires assistance.

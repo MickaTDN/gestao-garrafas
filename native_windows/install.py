@@ -85,6 +85,19 @@ def prepare_acl(root):
     native(["icacls.exe", root, "/grant:r", "*S-1-5-32-545:(OI)(CI)RX"])
 
 
+def wait_postgres_service():
+    from .windows import service_state
+
+    for _ in range(120):
+        status = service_state(SERVICES["postgres"])
+        if status == 4:
+            return
+        if status in (None, 1):
+            raise UnsafeOperation("O serviço PostgreSQL parou antes de ficar disponível.")
+        time.sleep(1)
+    raise UnsafeOperation("O PostgreSQL não ficou pronto para manutenção.")
+
+
 def wait_database(root, *, legacy=False):
     for _ in range(60):
         try:

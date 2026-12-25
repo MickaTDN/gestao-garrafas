@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -15,7 +16,7 @@ from native_windows.maintenance import UpdateActions, connection
 from native_windows.package import UnsafeOperation, digest, verify
 from native_windows.runtime import manage, read_state
 from native_windows.state import update
-from native_windows.windows import SERVICES, exists, service_state, uninstall
+from native_windows.windows import SERVICES, exists, service_state, stop, uninstall
 from tests.native_windows.windows_smoke import run
 
 
@@ -56,6 +57,16 @@ def probe(directory):
     recovery_identity = digest(root / "recovery-public.pem")
     manage(root, "shell", "-c",
         "from inventory.models import AuditEvent; AuditEvent.objects.create(action='synthetic.secrets.probe')")
+    stop(SERVICES["backup"])
+    backup_started = time.monotonic()
+    run(
+        [release / "python/python.exe", "-B", "-m", "native_windows.cli", "backup"],
+        cwd=release / "app", env={**os.environ, "GVA_NATIVE_CHANNEL": "synthetic"},
+    )
+    original_backup = max((root / "backups").glob("gva-*.gvabackup"), key=lambda file: file.stat().st_mtime_ns)
+    legacy_backup = directory / "legacy-original.gvabackup"
+    shutil.copyfile(original_backup, legacy_backup)
+    print(f"PR #48 backup and rehearsal: {time.monotonic() - backup_started:.1f}s", flush=True)
     journal = root / "maintenance.json"
     started = time.monotonic()
     reconcile = migration._reconcile
@@ -116,9 +127,87 @@ def probe(directory):
             "SELECT count(*) FROM inventory_auditevent WHERE action='synthetic.secrets.probe'"
         ).fetchone() == (1,)
     print(f"PR #48 update with two real interruptions and resumed activation: {time.monotonic() - started:.1f}s", flush=True)
+    prove_service_acl(root)
     uninstall()
     root.rename(root.with_name(root.name + "-CredentialProbe"))
     program.rename(program.with_name(program.name + " Complete"))
+
+    from native_windows.recovery_wizard import preview, restore
+
+    recovery_program = program.with_name(program.name + " Recovery")
+    rebuild = recovery_program / "releases/1.0.0"
+    shutil.copytree(directory / "package-1.0.0", rebuild)
+    manifest = verify(rebuild, policy)
+    request = {
+        "archive": str(legacy_backup),
+        "recovery_key": str(directory / "legacy-probe-recovery.pem"),
+        "recovery_password": "fictional legacy probe phrase",
+        "source_package": str(directory / "legacy-package-1.0.0/package.json"),
+    }
+    started = time.monotonic()
+    view = preview(root, rebuild / "payload", manifest, request, policy)
+    outcome = restore(root, rebuild / "payload", manifest, {
+        **request, "token": view["token"], "confirmed": True, "source_offline": True,
+        "confirmed_identity_history": True,
+    }, policy)
+    assert outcome["status"] == "verified-and-running"
+    assert read_state(root)["instance"] == state["instance"]
+    assert digest(root / "signing/signing.pem") == signed_identity
+    assert digest(root / "recovery-public.pem") == recovery_identity
+    for kind in credentials.ROLES:
+        current = credentials.read(root, kind)
+        assert current["django_key"] == before[kind]["django_key"]
+        assert current["password"] != before[kind]["password"]
+    credentials.require_clean(root)
+    health_http(root)
+    print(f"Legacy portable recovery without source vault: {time.monotonic() - started:.1f}s", flush=True)
+    uninstall()
+    root.rename(root.with_name(root.name + "-LegacyRecoveryProbe"))
+    recovery_program.rename(recovery_program.with_name(recovery_program.name + " Complete"))
+
+
+def prove_service_acl(root):
+    import ctypes
+    from ctypes import wintypes as w
+
+    checks = {"postgres": set(), "web": {"app"}, "backup": {"owner"}}
+    pids = json.loads(subprocess.check_output([
+        "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+        "Get-CimInstance Win32_Service | Where-Object Name -In GVAPostgres17,GVAWeb,GVABackup | "
+        "Select-Object Name,ProcessId | ConvertTo-Json -Compress",
+    ]))
+    by_name = {row["Name"]: row["ProcessId"] for row in pids}
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    api = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
+    kernel.OpenProcess.restype = w.HANDLE
+    kernel.CloseHandle.argtypes = [w.HANDLE]
+    api.OpenProcessToken.argtypes = [w.HANDLE, w.DWORD, ctypes.POINTER(w.HANDLE)]
+    api.DuplicateToken.argtypes = [w.HANDLE, ctypes.c_int, ctypes.POINTER(w.HANDLE)]
+    api.ImpersonateLoggedOnUser.argtypes = [w.HANDLE]
+    for service, allowed in checks.items():
+        process = kernel.OpenProcess(0x1000, False, by_name[SERVICES[service]])
+        token, impersonation = w.HANDLE(), w.HANDLE()
+        try:
+            assert process and api.OpenProcessToken(process, 0xA, ctypes.byref(token))
+            assert api.DuplicateToken(token, 2, ctypes.byref(impersonation))
+            assert api.ImpersonateLoggedOnUser(impersonation)
+            try:
+                for kind in credentials.ROLES:
+                    try:
+                        with credentials.path_for(root, kind).open("rb") as stream:
+                            assert stream.read(1)
+                    except PermissionError:
+                        assert kind not in allowed
+                    else:
+                        assert kind in allowed
+            finally:
+                assert api.RevertToSelf()
+        finally:
+            for handle in (impersonation, token, process):
+                if handle:
+                    kernel.CloseHandle(handle)
+    print("Effective SCM-token ACLs: PostgreSQL, Web and Backup separation verified", flush=True)
 
 
 if __name__ == "__main__":

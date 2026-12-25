@@ -41,18 +41,21 @@ def _service_sid(service):
     return matches.pop()
 
 
-def _verify_acl(path, kind):
+def _verify_acl(path, kind, *, legacy=False):
     # Protected, allow-only file ACL, with the exact service readers and no
     # service writes. Administrators/SYSTEM are the local trust boundary.
-    from .quarantine import security
+    from .quarantine import operator_sid, security
 
     descriptor = security(path)
-    owner = descriptor.split("G:", 1)[0].removeprefix("O:")
+    owner = descriptor.split("G:", 1)[0].split("D:", 1)[0].removeprefix("O:")
     admins = {"BA", "SY", "S-1-5-32-544", "S-1-5-18"}
-    if owner not in admins:
+    if owner not in admins and not (legacy and owner in {"LA", operator_sid()}):
         raise UnsafeOperation("Proprietário do segredo GVA não autorizado.")
     flags, _, aces = descriptor.split("D:", 1)[1].partition("(")
-    readers = {_service_sid(SERVICES[role]) for role in READERS.get(kind, ())}
+    allowed_roles = READERS.get(kind, ())
+    if legacy and kind == "app":
+        allowed_roles += ("backup",)
+    readers = {_service_sid(SERVICES[role]) for role in allowed_roles}
     seen = set()
     for ace in re.findall(r"\(([^()]*)\)", "(" + aces):
         mode, ace_flags, rights, object_type, inherited_type, sid = ace.split(";")
@@ -150,10 +153,12 @@ def legacy_present(root):
 
 def legacy_roles(root):
     try:
-        values = {
-            kind: _role(json.loads(_bytes(Path(root) / "secrets" / (kind + ".json"))), kind)
-            for kind in ROLES
-        }
+        values = {}
+        for kind in ROLES:
+            path = Path(root) / "secrets" / (kind + ".json")
+            refuse_reparse(path)
+            _verify_acl(path, kind, legacy=True)
+            values[kind] = _role(json.loads(_bytes(path)), kind)
         if values["owner"]["django_key"] != values["app"]["django_key"]:
             raise ValueError
         return values

@@ -53,17 +53,11 @@ def recover(root, release, manifest, request, trust_path):
                 "Recupere primeiro com a versão exata do backup; atualize apenas depois da validação."
             )
         saved = verify_archive(plain)
-        if metadata["instance"] != saved["instance"]:
-            raise UnsafeOperation("Identidade do backup inconsistente.")
+        from .recovery_wizard import validate_snapshot
+
         with open_archive(plain) as data:
+            state = validate_snapshot(data, metadata, saved, manifest)
             django_key = credentials.portable_key(data, pem, phrase)
-            with backup_member(data, "installation.json") as stream:
-                state = json.load(stream)
-        if (
-            state["database"] not in ("gva_native", "gva_native_synthetic")
-            or state["postgres_major"] != 17
-        ):
-            raise UnsafeOperation("Base de recuperação inválida.")
         from .windows import SERVICES, exists, free_port
 
         if any(exists(name) for name in SERVICES.values()):
@@ -82,34 +76,41 @@ def recover(root, release, manifest, request, trust_path):
         state["program_dir"] = str(Path(release).parents[2])
         state["uninstalled"] = False
         write_json(root / "installation.json", state)
-        configure(root, release, create=True)
-        prepare_acl(root)
-        credentials.initialize(root, django_key)
-        create_cluster(root)
-        with open_archive(plain) as data, backup_member(data, "database.dump") as dump:
-            pg_tool(root, "pg_restore", state["database"], stdin=dump)
-        from .maintenance import connection
-
-        with connection(root) as conn:
-            if not matching_evidence(evidence(conn), saved["evidence"]):
-                raise UnsafeOperation("O restauro difere do original; arranque continua bloqueado.")
-        grants(root)
-        from .backup_vault import bind_recovered
-
         try:
-            bind_recovered(root, state["instance"], pem, phrase)
-        except Exception as error:
-            raise UnsafeOperation(
-                "Restauro conservado. Não foi possível configurar o cofre local; mantenha os serviços parados e guarde a credencial original."
-            ) from error
-        write_json(
-            root / "recovery-verified.json",
-            {
-                "instance": state["instance"],
-                "version": state["version"],
-                "status": "verified-awaiting-IT-cutover",
-            },
-        )
+            configure(root, release, create=True)
+            prepare_acl(root)
+            credentials.initialize(root, django_key)
+            create_cluster(root)
+            with open_archive(plain) as data, backup_member(data, "database.dump") as dump:
+                pg_tool(root, "pg_restore", state["database"], stdin=dump)
+            from .maintenance import connection
+
+            with connection(root) as conn:
+                if not matching_evidence(evidence(conn), saved["evidence"]):
+                    raise UnsafeOperation("O restauro difere do original; arranque continua bloqueado.")
+            grants(root)
+            from .backup_vault import bind_recovered
+
+            try:
+                bind_recovered(root, state["instance"], pem, phrase)
+            except Exception as error:
+                raise UnsafeOperation(
+                    "Restauro conservado. Não foi possível configurar o cofre local; mantenha os serviços parados e guarde a credencial original."
+                ) from error
+            write_json(
+                root / "recovery-verified.json",
+                {
+                    "instance": state["instance"],
+                    "version": state["version"],
+                    "status": "verified-awaiting-IT-cutover",
+                },
+            )
+        except Exception:
+            from .windows import disable_all, stop_all
+
+            disable_all()
+            stop_all()
+            raise
     # Keep services disabled and journal present. Restored source may have a stale
     # Android sequence/history: no automatic publication, cutover or duplicate origin.
 
@@ -119,7 +120,7 @@ def approve_recovery(root, request):
     from .install import health_http, wait_database
     from .runtime import manage
     from .state import exclusive
-    from .windows import SERVICES, activate, disable_all, enable_autostart, native, stop_all
+    from .windows import SERVICES, activate, disable_all, enable_autostart, native, service_state, stop_all
 
     root = Path(root)
     with exclusive(root):
@@ -133,7 +134,8 @@ def approve_recovery(root, request):
             )
         try:
             native(["sc.exe", "config", SERVICES["postgres"], "start=", "demand"])
-            native(["sc.exe", "start", SERVICES["postgres"]])
+            if service_state(SERVICES["postgres"]) not in (2, 4):
+                native(["sc.exe", "start", SERVICES["postgres"]])
             wait_database(root)
             manage(root, "check", "--fail-level", "WARNING")
             manage(root, "migrate", "--check")
