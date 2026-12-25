@@ -62,6 +62,7 @@ class InitialResumeTests(TestCase):
         (self.root / "installation.json").write_text(json.dumps({"release": str(release)}))
         with (
             patch.object(initial_resume, "run_provision"),
+            patch.object(initial_resume, "verify", return_value={"version": "1.0.0", "channel": "synthetic"}),
             patch.object(initial_resume, "native") as native,
         ):
             with self.assertRaisesRegex(UnsafeOperation, "diário"):
@@ -117,6 +118,8 @@ class InitialResumeTests(TestCase):
                     "free_port",
                     "native",
                     "wait_database",
+                    "verify",
+                    "reconcile_credentials",
                     "manage",
                     "verify_empty_database",
                     "stop_all",
@@ -124,6 +127,7 @@ class InitialResumeTests(TestCase):
                     "activate",
                 )
             }
+            mocks["verify"].return_value = {"version": "1.0.0", "channel": "synthetic"}
             mocks["load"].return_value = {"instance": instance}
             mocks["stop_all"].side_effect = [OSError("synthetic interruption"), None]
             with self.assertRaises(OSError):
@@ -142,3 +146,33 @@ class InitialResumeTests(TestCase):
             mocks["activate"].assert_not_called()
         self.assertEqual(json.loads(journal.read_text())["phase"], "initial-resume-finalizing")
         self.assertFalse((self.root / "activation-permit").exists())
+
+    def test_completed_rotation_retries_only_with_authenticated_incoming_django(self):
+        from unittest.mock import MagicMock
+
+        from native_windows import credential_migration, credentials
+
+        (self.root / "secrets").mkdir()
+        for role in credentials.ROLES:
+            credentials.path_for(self.root, role).touch()
+        release = self.package / "payload"
+        profile = (True, False, True, False, False, False)
+        conn = MagicMock()
+        conn.__enter__.return_value = conn
+        conn.execute.return_value.fetchone.side_effect = [
+            profile, (True, False, False, False, False, False),
+        ] * 2
+        roles = credentials.new_roles()
+        with (
+            patch.object(credentials, "read", side_effect=lambda root, role: roles[role]),
+            patch.object(credential_migration, "_connect", return_value=conn),
+            patch.object(credential_migration, "rotate") as rotate,
+            patch.object(initial_resume, "wait_postgres_service"),
+            patch.object(initial_resume, "manage") as manage,
+            patch.object(initial_resume, "verify_empty_database") as empty,
+        ):
+            for _ in range(2):
+                initial_resume.reconcile_credentials(self.root, release, self.state)
+            rotate.assert_not_called()
+            self.assertEqual(empty.call_count, 2)
+            self.assertEqual([call.kwargs["release"] for call in manage.call_args_list], [release] * 2)

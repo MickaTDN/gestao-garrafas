@@ -592,6 +592,20 @@ def verify_sealed_tree(tree, expected):
             raise UnsafeOperation("Os bytes arquivados mudaram durante a proteção.")
 
 
+def restore_archived_tree(tree, expected):
+    from .ntfs_security import restore_privilege, set_sddl
+
+    verify_sealed_tree(tree, expected)
+    admit_trees({"data": expected})
+    with restore_privilege():
+        # Restore parents before children so inheritable ACE propagation cannot
+        # overwrite the descriptors already restored on child objects.
+        for name in sorted(expected, key=lambda value: (value.count("/"), value != ".", value)):
+            set_sddl(tree / name, expected[name]["acl"])
+    if inventory(tree) != expected:
+        raise UnsafeOperation("O inventário original de segurança não foi reposto integralmente.")
+
+
 def preview(root, request, trust):
     summary, _, _, _ = inputs(root, request, trust)
     return {**summary, "token": fingerprint([summary, request["ddn"]])}

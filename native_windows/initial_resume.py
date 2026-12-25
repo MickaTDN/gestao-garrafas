@@ -118,9 +118,46 @@ def verify_empty_database(root, state):
             raise UnsafeOperation("O perfil inicial foi alterado. A retoma foi bloqueada.")
 
 
+def reconcile_credentials(root, release, state):
+    from .credential_migration import _connect, rotate
+
+    schema_check = ("shell", "-c", "from native_windows.schema import assert_current; assert_current()")
+    pending = credentials.path_for(root, credentials.MIGRATION).exists()
+    legacy = credentials.legacy_present(root)
+    if legacy and not pending:
+        if credentials.uses_sealed_roles(root):
+            raise UnsafeOperation("Foram encontradas credenciais mistas sem diário de rotação.")
+        wait_database(root, legacy=True)
+        manage(root, *schema_check)
+        verify_empty_database(root, state)
+    if pending or legacy:
+        wait_postgres_service(root)
+        rotate(root, "first-install:" + digest(release.parent / "package.json"))
+
+    # Both binary state markers may still point to the old release. After the
+    # final unlink in rotate(), only the authenticated incoming Django works.
+    credentials.require_clean(root)
+    wait_postgres_service(root)
+    roles = {kind: credentials.read(root, kind) for kind in credentials.ROLES}
+    if (
+        roles["owner"]["django_key"] != roles["app"]["django_key"]
+        or roles["owner"]["password"] == roles["app"]["password"]
+    ):
+        raise UnsafeOperation("As credenciais seladas não correspondem à mesma instalação.")
+    for kind, value in roles.items():
+        with _connect(root, value) as conn:
+            profile = conn.execute(
+                "SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, "
+                "rolreplication, rolbypassrls FROM pg_roles WHERE rolname=current_user"
+            ).fetchone()
+            if profile != (True, False, kind == "owner", False, False, False):
+                raise UnsafeOperation("O perfil de acesso PostgreSQL diverge. Retoma bloqueada.")
+    manage(root, *schema_check, release=release)
+    verify_empty_database(root, state)
+
+
 def resume(root, release, manifest, request, trust_path):
     root, release = Path(root), Path(release)
-    run_provision(release, request)
     if (
         manifest["channel"] != "synthetic"
         or manifest["version"] != "1.0.0"
@@ -129,6 +166,9 @@ def resume(root, release, manifest, request, trust_path):
         raise UnsafeOperation(
             "A retoma exige confirmação e o instalador sintético 1.0.0 autorizado."
         )
+    if verify(release.parent, trust_path) != manifest:
+        raise UnsafeOperation("O pacote de retoma diverge do manifesto autenticado.")
+    run_provision(release, request)
     for name in (
         "installation.json",
         "maintenance.json",
@@ -201,25 +241,7 @@ def resume(root, release, manifest, request, trust_path):
         try:
             native(["sc.exe", "config", SERVICES["postgres"], "start=", "demand"])
             native(["sc.exe", "start", SERVICES["postgres"]])
-            pending_rotation = credentials.path_for(root, credentials.MIGRATION).exists()
-            if not pending_rotation:
-                wait_database(root, legacy=credentials.legacy_present(root))
-                manage(
-                    root, "shell", "-c",
-                    "from native_windows.schema import assert_current; assert_current()",
-                )
-                verify_empty_database(root, state)
-            if pending_rotation or credentials.legacy_present(root):
-                from .credential_migration import rotate
-
-                wait_postgres_service(root)
-                rotate(root, "first-install:" + digest(release.parent / "package.json"))
-                manage(
-                    root, "shell", "-c",
-                    "from native_windows.schema import assert_current; assert_current()",
-                    release=release,
-                )
-                verify_empty_database(root, state)
+            reconcile_credentials(root, release, state)
             run_provision(release, {**request, "synthetic": True}, root=root)
             # Provisioning is atomic. If it has committed and anything below is
             # interrupted, the guarded state deliberately requires assistance.

@@ -76,6 +76,19 @@ def main():
                 pass
             else:
                 raise AssertionError("Invalid secret was accepted: " + kind)
+        from native_windows.quarantine import durable_move, inventory, restore_archived_tree
+        from native_windows.recovery_wizard import archive_installation
+
+        sample = root / "rollback-source"
+        sample.mkdir()
+        windows.protect(sample, [("web", "RX")])
+        (sample / "fixture.bin").write_bytes(b"synthetic rollback fixture")
+        archived = root / "rollback-archived"
+        expected = inventory(sample)
+        assert archive_installation(sample, archived, root, token, "preserved") == expected
+        durable_move(archived, sample)
+        restore_archived_tree(sample, expected)
+        assert inventory(sample) == expected
         assert not any((root / "cluster").iterdir())
         print(
             "::notice::PASS: native NTFS service accounts, administrator credential access and private bootstrap directory",

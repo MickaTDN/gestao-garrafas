@@ -42,32 +42,57 @@ def _service_sid(service):
 
 
 def _verify_acl(path, kind, *, legacy=False):
-    # Protected, allow-only file ACL, with the exact service readers and no
-    # service writes. Administrators/SYSTEM are the local trust boundary.
-    from .quarantine import operator_sid, security
+    from .quarantine import security
 
-    descriptor = security(path)
+    verify_descriptor(security(path), kind, legacy=legacy)
+
+
+def verify_descriptor(descriptor, kind, *, legacy=False, directory=False):
+    from .quarantine import operator_sid
+
+    # Virtual accounts get only explicit file read rights. The protected
+    # parent may grant traverse/read, never writes or ownership to services.
     owner = descriptor.split("G:", 1)[0].split("D:", 1)[0].removeprefix("O:")
-    admins = {"BA", "SY", "S-1-5-32-544", "S-1-5-18"}
-    if owner not in admins and not (legacy and owner in {"LA", operator_sid()}):
+    aliases = {"S-1-5-32-544": "BA", "S-1-5-18": "SY"}
+    admins = {"BA", "SY"}
+    if aliases.get(owner, owner) not in admins and not (legacy and owner in {"LA", operator_sid()}):
         raise UnsafeOperation("Proprietário do segredo GVA não autorizado.")
     flags, _, aces = descriptor.split("D:", 1)[1].partition("(")
-    allowed_roles = READERS.get(kind, ())
+    allowed_roles = ("postgres", "web", "backup", "receiver", "wifi") if directory else READERS.get(kind, ())
     if legacy and kind == "app":
         allowed_roles += ("backup",)
     readers = {_service_sid(SERVICES[role]) for role in allowed_roles}
     seen = set()
     for ace in re.findall(r"\(([^()]*)\)", "(" + aces):
         mode, ace_flags, rights, object_type, inherited_type, sid = ace.split(";")
+        sid = aliases.get(sid, sid)
+        access = rights.casefold()
         if (
-            mode != "A" or ace_flags or object_type or inherited_type
-            or sid not in admins | readers or sid in seen
-            or (sid in readers and rights not in {"FR", "0x120089"})
+            mode != "A" or ace_flags not in ({"", "OICI", "CIOI"} if directory else {""})
+            or object_type or inherited_type or sid not in admins | readers or sid in seen
+            or (sid in admins and access not in {"fa", "0x1f01ff"})
+            or (sid in readers and access not in (
+                {"fr", "fxfr", "frfx", "0x120089", "0x1200a9"} if directory else {"fr", "0x120089"}
+            ))
         ):
             raise UnsafeOperation("ACL do segredo GVA incompatível com a identidade autorizada.")
         seen.add(sid)
-    if "P" not in flags or not readers.issubset(seen) or not {"BA", "S-1-5-32-544"} & seen:
+    if "P" not in flags or not admins.issubset(seen) or (not directory and not readers.issubset(seen)):
         raise UnsafeOperation("Permissões obrigatórias do segredo GVA em falta.")
+
+
+def protected_bytes(path, kind):
+    from .ntfs_security import handle_sddl, locked_object, read_handle
+
+    refuse_reparse(path)
+    with locked_object(path.parent, directory=True) as directory:
+        verify_descriptor(handle_sddl(directory), kind, directory=True)
+        with locked_object(path) as handle:
+            verify_descriptor(handle_sddl(handle), kind)
+            data = read_handle(handle, 32769)
+            if not 0 < len(data) <= 32768:
+                raise ValueError
+            return data
 
 
 def write(root, kind, value):
@@ -108,9 +133,7 @@ def read(root, kind):
 
     path = path_for(root, kind)
     try:
-        refuse_reparse(path)
-        _verify_acl(path, kind)
-        value = json.loads(crypt(_bytes(path), decrypt=True))
+        value = json.loads(crypt(protected_bytes(path, kind), decrypt=True))
         if (
             value["schema"] != 1 or value["kind"] != kind
             or value["instance"] != read_state(root)["instance"]

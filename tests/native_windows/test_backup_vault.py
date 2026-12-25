@@ -90,6 +90,7 @@ class BackupCredentialTests(TestCase):
             patch("native_windows.backup_vault.administrator"),
             patch("native_windows.backup_vault.crypt", return_value=b"new encrypted vault"),
             patch("native_windows.backup_vault.protect", side_effect=check_staging),
+            patch("native_windows.backup_vault.native"),
         ):
             backup_vault.save(self.root, {"password": "synthetic"})
         self.assertEqual(path.read_bytes(), b"new encrypted vault")

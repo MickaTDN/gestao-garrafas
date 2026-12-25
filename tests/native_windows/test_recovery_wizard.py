@@ -107,6 +107,11 @@ class RecoveryWizardTests(TestCase):
                 "wait_database",
             ):
                 calls[name] = stack.enter_context(patch("native_windows.recovery_wizard." + name))
+            for name in ("check_acl", "admit_trees", "verify_sealed_tree", "restore_archived_tree"):
+                calls[name] = stack.enter_context(patch("native_windows.quarantine." + name))
+            calls["seal_archived_tree"] = stack.enter_context(patch("native_windows.quarantine.seal_archived_tree"))
+            stack.enter_context(patch("native_windows.quarantine.inventory", return_value={}))
+            stack.enter_context(patch("native_windows.quarantine.durable_move", side_effect=lambda old, new: old.rename(new)))
             stack.enter_context(patch("native_windows.maintenance.validate_material"))
             stack.enter_context(patch("native_windows.credentials.initialize"))
             calls["bind_recovered"] = stack.enter_context(patch("native_windows.backup_vault.bind_recovered"))
@@ -305,6 +310,27 @@ class RecoveryWizardTests(TestCase):
             (self.root / "cluster/precious").read_bytes(), b"confirmed-data-and-history"
         )
         self.assertFalse((self.root / "activation-permit").exists())
+
+    def test_failed_seal_blocks_all_activation_and_keeps_original_and_receipt(self):
+        with self.boundaries() as calls:
+            calls["seal_archived_tree"].side_effect = UnsafeOperation("synthetic ACL failure")
+            with self.assertRaises(UnsafeOperation):
+                restore(self.root, self.release, self.manifest, self.request, self.root / "package-policy.json")
+            calls["activate"].assert_not_called()
+            calls["configure"].assert_not_called()
+        control = self.root.with_name(self.root.name + "-RecoveryControl")
+        self.assertTrue((control / "pending.json").is_file())
+        self.assertEqual(len(list(control.glob("*-preserved-inventory.json"))), 1)
+        self.assertEqual((self.root / "cluster/precious").read_bytes(), b"confirmed-data-and-history")
+
+    def test_failed_tree_is_sealed_before_original_acl_is_restored(self):
+        with self.boundaries(failing="health_http") as calls:
+            with self.assertRaises(UnsafeOperation):
+                restore(self.root, self.release, self.manifest, self.request, self.root / "package-policy.json")
+            self.assertEqual(calls["seal_archived_tree"].call_count, 2)
+            calls["restore_archived_tree"].assert_called_once_with(self.root, {})
+        self.assertEqual((self.root / "cluster/precious").read_bytes(), b"confirmed-data-and-history")
+        self.assertEqual(len(list(self.parent.glob("data-Failed-*"))), 1)
 
 
 class ExternalBackupDestinationTests(TestCase):

@@ -169,7 +169,7 @@ def probe(directory):
     recovery_program.rename(recovery_program.with_name(recovery_program.name + " Complete"))
 
 
-def prove_service_acl(root):
+def prove_service_acl(root, *, archived=None):
     """Ask Windows Authz to evaluate the installed DACL for each SCM SID."""
     import ctypes
     from ctypes import wintypes as w
@@ -211,14 +211,23 @@ def prove_service_acl(root):
     manager = ptr()
     assert authz.AuthzInitializeResourceManager(1, None, None, None, None, ctypes.byref(manager))
     try:
-        for service, allowed in {"postgres": set(), "web": {"app"}, "backup": {"owner"}}.items():
+        by_role = {
+            "postgres": set(), "web": {"app"}, "backup": {"owner"}, "publisher": set(),
+            "wifi": {"app"}, "receiver": {"app"},
+        }
+        for service, allowed in by_role.items():
+            if archived is not None:
+                allowed = set()
             sid, context = ptr(), ptr()
             assert advapi.ConvertStringSidToSidW(credentials._service_sid(SERVICES[service]), ctypes.byref(sid))
             try:
                 assert authz.AuthzInitializeContextFromSid(2, sid, manager, None, Luid(), None, ctypes.byref(context))
-                for kind in credentials.ROLES:
-                    path = credentials.path_for(root, kind)
-                    credentials._verify_acl(path, kind)
+                paths = {kind: credentials.path_for(archived or root, kind) for kind in credentials.ROLES}
+                if archived is not None:
+                    paths["postgres"] = archived / "cluster/PG_VERSION"
+                for kind, path in paths.items():
+                    if archived is None:
+                        credentials._verify_acl(path, kind)
                     descriptor = ptr()
                     assert advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
                         security(path), 1, ctypes.byref(descriptor), None,
@@ -241,7 +250,7 @@ def prove_service_acl(root):
                 kernel.LocalFree(sid)
     finally:
         authz.AuthzFreeResourceManager(manager)
-    print("Windows Authz: installed SCM SID permissions verified for PostgreSQL, Web and Backup", flush=True)
+    print("Windows Authz: permissions verified for all six SCM SIDs", flush=True)
 
 
 if __name__ == "__main__":

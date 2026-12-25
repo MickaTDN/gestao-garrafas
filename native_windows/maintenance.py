@@ -15,9 +15,10 @@ from pathlib import Path
 import psycopg
 from psycopg import sql
 
-from . import credentials
+from . import backup_origin, credentials
 from .crypto_backup import decrypt, encrypt, stream_digest, wrap_django_key
 from .encrypted_spool import EncryptedSpool
+from .gateway_secrets import CONFIGS, public_config, retire_legacy_tokens
 from .package import UnsafeOperation, digest, refuse_reparse, verify
 from .runtime import environment, manage, read_state
 from .state import exclusive, write_json
@@ -288,10 +289,13 @@ def backup(root, *, recovery_envelope=None, prune=True, legacy=False):
                     add_backup_entry(handle, "secrets/django-key.portable", io.BytesIO(wrapped), len(wrapped))
                     for name, source in backup_sources(root):
                         with source.open("rb") as stream:
+                            if name in CONFIGS:
+                                safe_config = json.dumps(public_config(stream), sort_keys=True).encode()
+                                stream = io.BytesIO(safe_config)
                             sha256, size = stream_digest(stream)
                             files[name] = {"size": size, "sha256": sha256}
                             add_backup_entry(handle, name, stream, size)
-                    manifest = json.dumps({
+                    snapshot_manifest = {
                         "schema": 1,
                         "instance": state["instance"],
                         "version": state["version"],
@@ -299,7 +303,11 @@ def backup(root, *, recovery_envelope=None, prune=True, legacy=False):
                         "channel": state["channel"],
                         "evidence": before,
                         "files": files,
-                    }, sort_keys=True).encode()
+                    }
+                    snapshot_manifest["producer"] = backup_origin.sign(
+                        snapshot_manifest, (root / "signing/signing.pem").read_bytes(),
+                    )
+                    manifest = json.dumps(snapshot_manifest, sort_keys=True).encode()
                     add_backup_entry(handle, "manifest.json", io.BytesIO(manifest), len(manifest))
             finally:
                 conn.execute("ROLLBACK")
@@ -324,10 +332,13 @@ def backup(root, *, recovery_envelope=None, prune=True, legacy=False):
                 "package_sha256": state["package_sha256"],
                 "channel": state["channel"],
                 "created_at": datetime.now(timezone.utc).isoformat(),
+                "producer_proof": 1,
             },
             recovery_envelope=recovery_envelope,
         )
-        # Record transport integrity. GCM authentication is checked during recovery/update.
+        # Store transport integrity and a rehearsal receipt. The producer
+        # signature lives in the portable manifest and survives file export.
+        origin = backup_origin.verify(snapshot_manifest, required=True)
         write_json(
             target.with_suffix(".sha256.json"),
             {
@@ -335,6 +346,7 @@ def backup(root, *, recovery_envelope=None, prune=True, legacy=False):
                 "size": target.stat().st_size,
                 "authenticated": True,
                 "restore_verified": True,
+                "producer_sha256": origin["sha256"],
             },
         )
         destination = config.get("copy_to")
@@ -431,6 +443,7 @@ def verify_archive(path):
                     h.update(block)
             if h.hexdigest() != expected["sha256"]:
                 raise UnsafeOperation("Integridade do backup falhou.")
+        backup_origin.verify(manifest)
         return manifest
 
 
@@ -457,7 +470,10 @@ def restore_material(data, root):
             destination = root / name
             destination.parent.mkdir(parents=True, exist_ok=True)
             with destination.open("xb") as target, backup_member(data, name) as source:
-                shutil.copyfileobj(source, target)
+                if name in CONFIGS:
+                    target.write(json.dumps(public_config(source), sort_keys=True).encode())
+                else:
+                    shutil.copyfileobj(source, target)
 
 
 def extract_verified(path, target):
@@ -620,6 +636,7 @@ class UpdateActions:
 
     def migrate(self):
         # Old code never starts again. Schema migration runs as owner with NEW code.
+        retire_legacy_tokens(self.root)
         state_path = self.root / "installation.json"
         write_json(state_path, {**self.old, "release": str(self.release)})
         try:

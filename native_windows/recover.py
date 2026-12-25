@@ -32,6 +32,9 @@ def recover(root, release, manifest, request, trust_path):
         raise UnsafeOperation(
             "A recuperação exige uma pasta NOVA; nenhum dado existente foi substituído."
         )
+    from .recovery_wizard import check_other_archives
+
+    check_other_archives(root)
     root.mkdir(parents=True, exist_ok=True)
     protect(root)
     write_json(root / "maintenance.json", {"phase": "recovery-started"})
@@ -57,6 +60,9 @@ def recover(root, release, manifest, request, trust_path):
 
         with open_archive(plain) as data:
             state = validate_snapshot(data, metadata, saved, manifest)
+            from .backup_origin import verify as verify_origin
+
+            verify_origin(saved, required=metadata.get("producer_proof") is not None)
             django_key = credentials.portable_key(data, pem, phrase)
         from .windows import SERVICES, exists, free_port
 

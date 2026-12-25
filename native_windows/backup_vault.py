@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 
 from .package import UnsafeOperation, refuse_reparse
-from .windows import administrator, protect
+from .windows import administrator, native, protect
 
 NAME = "backup-vault.dpapi"
 
@@ -63,6 +63,7 @@ def save(root, value):
         temporary = Path(stream.name)
     try:
         protect(temporary)
+        native(["icacls.exe", temporary, "/setowner", "*S-1-5-32-544"])
         with temporary.open("wb") as stream:
             stream.write(encrypted)
             stream.flush()
@@ -76,12 +77,9 @@ def load(root):
     administrator()
     try:
         path = Path(root) / "secrets" / NAME
-        refuse_reparse(path)
-        with path.open("rb") as stream:
-            data = stream.read(32769)
-        if not 0 < len(data) <= 32768:
-            raise ValueError
-        value = json.loads(crypt(data, decrypt=True))
+        from .credentials import protected_bytes
+
+        value = json.loads(crypt(protected_bytes(path, "vault"), decrypt=True))
         if value["schema"] != 1:
             raise ValueError
         return value

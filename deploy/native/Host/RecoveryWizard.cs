@@ -114,6 +114,12 @@ internal static class RecoveryWizard
                     string? date = preview.GetProperty("created_at").GetString();
                     summary += date != null ? "Data autenticada da cópia: " + date + "\n" : "Data do ficheiro (cópia antiga): " + preview.GetProperty("file_date").GetString() + "\n";
                     summary += "Manifesto do instalador (SHA-256): " + preview.GetProperty("package_sha256").GetString() + "\n";
+                    var producer = preview.GetProperty("producer");
+                    summary += producer.GetProperty("status").GetString() switch {
+                        "verified" => "Assinatura da cópia confirmada pela origem já registada.\n",
+                        "signed-unpinned" => "A cópia está assinada. Confirme a impressão digital por um canal independente: " + producer.GetProperty("sha256").GetString() + "\n",
+                        _ => "Cópia de formato anterior com integridade verificada e sem prova assinada do produtor.\n"
+                    };
                     var phase = preview.GetProperty("maintenance").GetString();
                     if (phase != null) summary += phase == "before-migration" ? "Interrupção anterior à migração.\n" : "A migração pode ter alterado o esquema.\n";
                     var labels = new Dictionary<string, string> { ["inventory_reference"] = "Referências", ["inventory_movement"] = "Movimentos e inventários", ["inventory_movementline"] = "Linhas de movimentos", ["inventory_location"] = "Localizações", ["inventory_sector"] = "Setores", ["accounts_user"] = "Utilizadores", ["accounts_accessprofile"] = "Perfis", ["inventory_document"] = "Documentos e assinaturas", ["inventory_auditevent"] = "Registos de auditoria" };

@@ -13,7 +13,7 @@ from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import credentials
+from . import backup_origin, credentials
 from .crypto_backup import LIMIT, decrypt
 from .encrypted_spool import EncryptedSpool
 from .install import create_cluster, health_http, prepare_acl, wait_database
@@ -249,6 +249,15 @@ def prepared(root, release, manifest, request, trust_path=None):
         recovery_envelope = header(frozen).get("recovery")
         with backup_member(data, "recovery-public.pem") as public:
             matching_key(pem, phrase, public.read(32769))
+        anchors = set()
+        local_trust = root / "signing/origin.vatrust.json"
+        if (root / "installation.json").is_file() and read_state(root)["instance"] == state["instance"]:
+            refuse_reparse(local_trust)
+            if local_trust.is_file():
+                anchors = backup_origin.trust_fingerprints(local_trust)
+        origin = backup_origin.verify(
+            saved, required=metadata.get("producer_proof") is not None, trusted_keys=anchors,
+        )
         django_key = credentials.portable_key(data, pem, phrase)
         portable_password = None
         if recovery_envelope:
@@ -260,6 +269,7 @@ def prepared(root, release, manifest, request, trust_path=None):
         )
         binding = {
             "backup": backup_hash,
+            "producer": origin,
             "destination": current,
             "package": digest(release.parent / "package.json"),
             "journal": journal_hash,
@@ -268,6 +278,7 @@ def prepared(root, release, manifest, request, trust_path=None):
         summary = {
             "token": token,
             "sha256": binding["backup"],
+            "producer": origin,
             "instance": state["instance"],
             "version": state["version"],
             "target_version": manifest["version"],
@@ -298,7 +309,43 @@ def preview(root, release, manifest, request, trust_path=None):
         return summary
 
 
+def archive_installation(root, destination, control, operation, label):
+    from .quarantine import (
+        admit_trees,
+        durable_move,
+        inventory,
+        seal_archived_tree,
+        verify_sealed_tree,
+    )
+
+    refuse_reparse(root)
+    refuse_reparse(destination)
+    if destination.exists():
+        raise UnsafeOperation("O destino de preservação já existe.")
+    original = inventory(root)
+    admit_trees({"data": original})
+    write_json(control / f"{operation}-{label}-inventory.json", original, durable=True)
+    seal_archived_tree(root, original)
+    durable_move(root, destination)
+    verify_sealed_tree(destination, original)
+    return original
+
+
+def check_other_archives(root):
+    from .quarantine import admit_acl, inventory
+
+    for suffix in ("-Preserved-", "-Failed-"):
+        for directory in root.parent.glob(root.name + suffix + "*"):
+            refuse_reparse(directory)
+            if not directory.is_dir():
+                raise UnsafeOperation("Destino de preservação anterior inválido.")
+            for row in inventory(directory).values():
+                admit_acl(row["acl"], "BA", private=True)
+
+
 def restore(root, release, manifest, request, trust_path):
+    from .quarantine import check_acl, durable_move, restore_archived_tree
+
     administrator()
     root, release = Path(root), Path(release)
     trusted_policy = Path(trust_path).read_bytes()
@@ -307,6 +354,7 @@ def restore(root, release, manifest, request, trust_path):
     refuse_reparse(control)
     control.mkdir(exist_ok=True)
     protect(control)
+    check_acl(control, private=True)
     pending = control / "pending.json"
     with (
         exclusive(control),
@@ -360,13 +408,15 @@ def restore(root, release, manifest, request, trust_path):
             "id": operation,
             "phase": "validated",
             "backup_sha256": summary["sha256"],
+            "producer": summary.get("producer"),
             "previous_preserved": preserved.name if previous else None,
         }
         # Only known service configurations are ever changed. A fresh destination
         # is required when another application's services occupy these names.
-        old_moved = False
+        previous_inventory = None
         owns_journal = False
         vault_failed = False
+        check_other_archives(root)
         try:
             if previous:
                 with exclusive(root):
@@ -379,11 +429,11 @@ def restore(root, release, manifest, request, trust_path):
                         owns_journal = True
                     disable_all()
                     stop_all()
-                    write_json(pending, record)
-                root.rename(preserved)
-                old_moved = True
+                    write_json(pending, record, durable=True)
+                    owns_journal = True
+                previous_inventory = archive_installation(root, preserved, control, operation, "preserved")
             else:
-                write_json(pending, record)
+                write_json(pending, record, durable=True)
                 root.mkdir(exist_ok=False)
             root.mkdir(exist_ok=True)
             protect(root)
@@ -463,6 +513,7 @@ def restore(root, release, manifest, request, trust_path):
                     {
                         "backup_sha256": summary["sha256"],
                         "authorization": "Windows administrator",
+                        "producer": summary.get("producer"),
                         "previous_preserved": preserved.name if previous else None,
                     }
                 )
@@ -495,13 +546,14 @@ def restore(root, release, manifest, request, trust_path):
                 stop_all()
                 record.update(failed=True, category=type(error).__name__)
                 if (
-                    old_moved and not journal_hash and not vault_failed
+                    previous_inventory is not None and not journal_hash and not vault_failed
                     and not credentials.legacy_present(preserved)
                 ):
                     if root.exists():
                         write_json(root / "maintenance.json", record)
-                        root.rename(failed)
-                    preserved.rename(root)
+                        archive_installation(root, failed, control, operation, "failed")
+                    durable_move(preserved, root)
+                    restore_archived_tree(root, previous_inventory)
                     if previous.get("uninstalled"):
                         from .windows import uninstall
 
@@ -531,7 +583,7 @@ def restore(root, release, manifest, request, trust_path):
                     write_json(root / ("recovery-failed-" + operation + ".json"), record)
                     (root / "maintenance.json").unlink(missing_ok=True)
                     pending.unlink(missing_ok=True)
-                elif root.exists():
+                elif root.exists() and (journal_hash is None or previous_inventory is not None):
                     write_json(root / "maintenance.json", record)
             except Exception:
                 # If rollback cannot be proven, retain the maintenance gate.

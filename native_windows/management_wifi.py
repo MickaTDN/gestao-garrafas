@@ -7,6 +7,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from .gateway_secrets import runtime_config
 from .package import UnsafeOperation, refuse_reparse
 from .runtime import environment, read_state
 from .state import exclusive, write_json
@@ -158,6 +159,7 @@ def setup(root, request):
         protect(target, [("wifi", "R"), ("backup", "R")])
         for name in ("server-chain.crt", "server.key", "device-ca.crt", "device-ca.crl"):
             shutil.copyfile(source.parent / name, target / name)
+        config.pop("proxy_token")
         write_json(target / "config.json", config)
         runtime = root / "runtime/wifi"
         runtime.mkdir(exist_ok=True)
@@ -229,74 +231,74 @@ def start(root, stop_file):
     release = Path(state["release"])
     config = json.loads((root / "secrets/management-wifi/config.json").read_text())
     runtime = root / "runtime/wifi"
-    path = runtime / "nginx.conf"
-    path.write_text(render(root, release, config))
-    args = [str(release / "nginx/nginx.exe"), "-p", str(runtime) + "/", "-c", str(path)]
-    subprocess.run(
-        [*args, "-t"], check=True, timeout=20, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-    )
-    env = environment(root)
-    env["DJANGO_SETTINGS_MODULE"] = "config.native_wifi"
-    processes = []
-    try:
-        backend = subprocess.Popen(
-            [str(release / "python/python.exe"), "-B", "-m", "native_windows.wifi_backend"],
-            env=env,
-            cwd=release / "app",
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+    with runtime_config(runtime, config, lambda value: render(root, release, value)) as (config, path):
+        args = [str(release / "nginx/nginx.exe"), "-p", str(runtime) + "/", "-c", str(path)]
+        subprocess.run(
+            [*args, "-t"], check=True, timeout=20, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
-        processes.append(backend)
-        import urllib.request
-
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        for _ in range(60):
-            if backend.poll() is not None:
-                raise UnsafeOperation("Backend HTTPS terminou durante o arranque.")
-            if not owns_listener(config["backend_port"], backend.pid):
-                time.sleep(0.5)
-                continue
-            try:
-                req = urllib.request.Request(
-                    f"http://127.0.0.1:{config['backend_port']}/_native_wifi_ready",
-                    headers={
-                        "Host": f"{config['hostname']}:{config['port']}",
-                        "X-Forwarded-Proto": "https",
-                        "X-GVA-Proxy": config["proxy_token"],
-                    },
-                )
-                with opener.open(req, timeout=1) as response:
-                    if response.status == 200:
-                        break
-            except OSError:
-                time.sleep(0.5)
-        else:
-            raise UnsafeOperation("Backend HTTPS indisponível.")
-        if backend.poll() is not None or not owns_listener(config["backend_port"], backend.pid):
-            raise UnsafeOperation("O listener não pertence ao backend autorizado.")
-        proxy = subprocess.Popen(
-            [*args, "-g", "daemon off;"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-        )
-        processes.append(proxy)
-        Path(str(stop_file) + ".ready").write_text("ready")
-        while not Path(stop_file).exists():
-            if any(p.poll() is not None for p in processes):
-                raise UnsafeOperation("O acesso Wi-Fi parou.")
-            time.sleep(0.5)
-    finally:
+        env = environment(root)
+        env["DJANGO_SETTINGS_MODULE"] = "config.native_wifi"
+        env["GVA_GATEWAY_TOKEN"] = config["proxy_token"]
+        processes = []
         try:
-            if len(processes) == 2 and processes[1].poll() is None:
-                subprocess.run(
-                    [*args, "-s", "quit"],
-                    timeout=15,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                processes[1].wait(timeout=45)
+            backend = subprocess.Popen(
+                [str(release / "python/python.exe"), "-B", "-m", "native_windows.wifi_backend"],
+                env=env,
+                cwd=release / "app",
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            processes.append(backend)
+            import urllib.request
+
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            for _ in range(60):
+                if backend.poll() is not None:
+                    raise UnsafeOperation("Backend HTTPS terminou durante o arranque.")
+                if not owns_listener(config["backend_port"], backend.pid):
+                    time.sleep(0.5)
+                    continue
+                try:
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{config['backend_port']}/_native_wifi_ready",
+                        headers={
+                            "Host": f"{config['hostname']}:{config['port']}",
+                            "X-Forwarded-Proto": "https",
+                            "X-GVA-Proxy": config["proxy_token"],
+                        },
+                    )
+                    with opener.open(req, timeout=1) as response:
+                        if response.status == 200:
+                            break
+                except OSError:
+                    time.sleep(0.5)
+            else:
+                raise UnsafeOperation("Backend HTTPS indisponível.")
+            if backend.poll() is not None or not owns_listener(config["backend_port"], backend.pid):
+                raise UnsafeOperation("O listener não pertence ao backend autorizado.")
+            proxy = subprocess.Popen(
+                [*args, "-g", "daemon off;"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+            processes.append(proxy)
+            Path(str(stop_file) + ".ready").write_text("ready")
+            while not Path(stop_file).exists():
+                if any(p.poll() is not None for p in processes):
+                    raise UnsafeOperation("O acesso Wi-Fi parou.")
+                time.sleep(0.5)
         finally:
-            # Only our HTTP/proxy children, never PostgreSQL. Roll back any
-            # interrupted request instead of leaving an old backend orphaned.
-            for process in processes:
-                if process.poll() is None:
-                    process.terminate()
-                    process.wait(timeout=10)
+            try:
+                if len(processes) == 2 and processes[1].poll() is None:
+                    subprocess.run(
+                        [*args, "-s", "quit"],
+                        timeout=15,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    processes[1].wait(timeout=45)
+            finally:
+                # Only our HTTP/proxy children, never PostgreSQL. Roll back any
+                # interrupted request instead of leaving an old backend orphaned.
+                for process in processes:
+                    if process.poll() is None:
+                        process.terminate()
+                        process.wait(timeout=10)

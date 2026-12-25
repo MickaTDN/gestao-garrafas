@@ -69,6 +69,9 @@ def prepare_acl(root):
         path = root / name
         path.mkdir(parents=True, exist_ok=True)
         protect(path, rights)
+    private = root / "secrets"
+    native(["icacls.exe", private, "/setowner", "*S-1-5-32-544"])
+    native(["icacls.exe", private, "/grant:r", f"NT SERVICE\\{SERVICES['postgres']}:RX"])
     if (root / "secrets/backup-vault.dpapi").exists():
         protect(root / "secrets/backup-vault.dpapi")
     if (root / "secrets/recovery-envelope.json").exists():
