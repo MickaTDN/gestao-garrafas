@@ -1,7 +1,6 @@
 """Opt-in management gateway, separate from the offline Stock publisher."""
 
 import json
-import secrets
 import shutil
 import subprocess
 import time
@@ -25,7 +24,7 @@ def approved(root):
     return scm_approved(root, "wifi")
 
 
-def render(root, release, config):
+def validate_config(root, release, config):
     # Reuse the reviewed RFC1918/client allowlist checks, without changing Stock.
     from .publisher import validate_network
 
@@ -44,7 +43,13 @@ def render(root, release, config):
         or port in (state["db_port"], state["http_port"], config["port"])
     ):
         raise UnsafeOperation("Portas de gestão inválidas ou sobrepostas.")
-    if not re.fullmatch(r"[a-f0-9]{64}", config["proxy_token"]):
+
+
+def render(root, release, config):
+    import re
+
+    validate_config(root, release, config)
+    if not re.fullmatch(r"[a-f0-9]{64}", config.get("proxy_token", "")):
         raise UnsafeOperation("Segredo do proxy inválido.")
     runtime = Path(root) / "runtime/wifi"
     tls = Path(root) / "secrets/management-wifi"
@@ -79,7 +84,7 @@ def render(root, release, config):
         'add_header Strict-Transport-Security "max-age=3600" always;',
         "location = /_native_wifi_ready { return 404; }",
         "location / {",
-        f"proxy_pass http://127.0.0.1:{port};",
+        f"proxy_pass http://127.0.0.1:{config['backend_port']};",
         "proxy_next_upstream off; proxy_cache off;",
         "proxy_connect_timeout 5s; proxy_read_timeout 60s;",
         f'proxy_set_header Host "{config["hostname"]}:{config["port"]}";',
@@ -112,10 +117,9 @@ def setup(root, request):
         config = json.loads(source.read_text())
         if config.get("it_approved") is not True:
             raise UnsafeOperation("Configuração exige aprovação da informática.")
-        config["proxy_token"] = secrets.token_hex(32)
         config["enabled"] = False
         release = Path(read_state(root)["release"])
-        render(root, release, config)
+        validate_config(root, release, config)
         from .gateway_network import validate_gateway_ports
 
         validate_gateway_ports(root, config, sibling="sheet-receiver")
@@ -138,7 +142,7 @@ def setup(root, request):
         protect(target, [("wifi", "R"), ("backup", "R")])
         for name in ("server-chain.crt", "server.key", "device-ca.crt", "device-ca.crl"):
             shutil.copyfile(source.parent / name, target / name)
-        config.pop("proxy_token")
+        config.pop("proxy_token", None)
         write_json(target / "config.json", config)
         runtime = root / "runtime/wifi"
         runtime.mkdir(exist_ok=True)
@@ -172,7 +176,7 @@ def control(root, request):
     from .gateway_lifecycle import control as scm_control
 
     root = Path(root)
-    scm_control(root, "wifi", request, lambda config: render(root, Path(read_state(root)["release"]), config))
+    scm_control(root, "wifi", request, lambda config: validate_config(root, Path(read_state(root)["release"]), config))
 
 
 def start(root, stop_file):

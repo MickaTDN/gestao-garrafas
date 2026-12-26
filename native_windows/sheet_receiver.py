@@ -2,7 +2,6 @@
 
 import json
 import re
-import secrets
 import shutil
 import subprocess
 import time
@@ -47,7 +46,7 @@ def prepare_account(root):
         )
 
 
-def render(root, release, config):
+def validate_config(root, release, config):
     from .publisher import validate_network
 
     validate_network(release, root, config)
@@ -62,7 +61,6 @@ def render(root, release, config):
             p in (state["db_port"], state["http_port"], urlsplit(stock).port or 443) for p in ports
         )
         or receiver == stock
-        or not re.fullmatch(r"[a-f0-9]{64}", config["proxy_token"])
     ):
         raise UnsafeOperation("Portas/origens de receção inválidas ou sobrepostas.")
     devices = config["devices"]
@@ -71,6 +69,12 @@ def render(root, release, config):
     for fingerprint, device in devices.items():
         if not re.fullmatch(r"[a-f0-9]{64}", fingerprint) or str(uuid.UUID(device)) != device:
             raise UnsafeOperation("Associação certificado/dispositivo inválida.")
+
+
+def render(root, release, config):
+    validate_config(root, release, config)
+    if not re.fullmatch(r"[a-f0-9]{64}", config.get("proxy_token", "")):
+        raise UnsafeOperation("Segredo do proxy inválido.")
     runtime, tls = Path(root) / "runtime/receiver", Path(root) / "secrets/sheet-receiver"
 
     def q(path):
@@ -138,10 +142,10 @@ def setup(root, request):
         config = json.loads(source.read_text())
         if config.get("it_approved") is not True:
             raise UnsafeOperation("Exige aprovação explícita da informática.")
-        config.update(proxy_token=secrets.token_hex(32), enabled=False)
+        config["enabled"] = False
         config["origin"] = f"https://{config['hostname']}:{config['port']}"
         release = Path(read_state(root)["release"])
-        render(root, release, config)
+        validate_config(root, release, config)
         from .gateway_network import validate_gateway_ports
 
         validate_gateway_ports(root, config, sibling="management-wifi")
@@ -158,7 +162,7 @@ def setup(root, request):
         protect(target, [("receiver", "R"), ("backup", "R")])
         for name in TLS_FILES:
             shutil.copyfile(source.parent / name, target / name)
-        config.pop("proxy_token")
+        config.pop("proxy_token", None)
         write_json(target / "config.json", config)
         runtime = root / "runtime/receiver"
         runtime.mkdir(exist_ok=True)
@@ -182,7 +186,7 @@ def control(root, request):
     from .gateway_lifecycle import control as scm_control
 
     root = Path(root)
-    scm_control(root, "receiver", request, lambda config: render(root, Path(read_state(root)["release"]), config))
+    scm_control(root, "receiver", request, lambda config: validate_config(root, Path(read_state(root)["release"]), config))
 
 
 def start(root, stop_file):
