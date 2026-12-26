@@ -216,7 +216,7 @@ def main():
     elif args.action == "recover":
         from .recover import recover
 
-        recover(root, release, manifest, request, trust_path)
+        print(json.dumps(recover(root, release, manifest, request, trust_path)))
     elif args.action == "backup":
         from .maintenance import backup
         from .state import exclusive

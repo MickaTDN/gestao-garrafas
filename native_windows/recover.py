@@ -62,9 +62,9 @@ def recover(root, release, manifest, request, trust_path):
 
         with open_archive(plain) as data:
             state = validate_snapshot(data, metadata, saved, manifest)
-            from .backup_origin import verify as verify_origin
+            from .backup_origin import verify_recovery
 
-            verify_origin(saved, required=metadata.get("producer_proof") is not None)
+            origin = verify_recovery(saved, metadata, request)
             django_key = credentials.portable_key(data, pem, phrase)
         from .windows import SERVICES, exists, free_port
 
@@ -112,6 +112,7 @@ def recover(root, release, manifest, request, trust_path):
                     "instance": state["instance"],
                     "version": state["version"],
                     "status": "verified-awaiting-IT-cutover",
+                    "producer": origin,
                 },
             )
         except Exception:
@@ -122,6 +123,7 @@ def recover(root, release, manifest, request, trust_path):
             raise
     # Keep services disabled and journal present. Restored source may have a stale
     # Android sequence/history: no automatic publication, cutover or duplicate origin.
+    return {"status": "verified-awaiting-IT-cutover", "producer": origin}
 
 
 def approve_recovery(root, request):

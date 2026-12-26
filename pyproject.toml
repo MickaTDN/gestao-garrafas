@@ -21,10 +21,11 @@ dependencies = [
 dev = [
     "ruff>=0.12,<1",
     "playwright>=1.55,<2",
-    "pypdf>=6,<7",
+    "pypdf>=7.4.2,<8",
 ]
 security = [
     "pip-audit==2.10.1",
+    "filelock>=4.7.0,<5",
     "zizmor==1.31.1",
     "PyYAML==6.0.3",
 ]

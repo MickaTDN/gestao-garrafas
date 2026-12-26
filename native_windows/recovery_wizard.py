@@ -255,10 +255,7 @@ def prepared(root, release, manifest, request, trust_path=None):
             refuse_reparse(local_trust)
             if local_trust.is_file():
                 anchors = backup_origin.trust_fingerprints(local_trust)
-        origin = backup_origin.verify(
-            saved, required=metadata.get("producer_proof") is not None, trusted_keys=anchors,
-            independent_anchor=request.get("origin_anchor"),
-        )
+        origin = backup_origin.verify_recovery(saved, metadata, request, trusted_keys=anchors)
         django_key = credentials.portable_key(data, pem, phrase)
         portable_password = None
         if recovery_envelope:

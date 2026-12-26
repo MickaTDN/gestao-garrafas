@@ -29,9 +29,21 @@ jobs:
           uv run --frozen --group security python -m unittest discover -s tests/security -v
           uv run --frozen --group security python scripts/check_workflows.py
           uv run --frozen --group security zizmor --offline --persona auditor --min-severity informational --min-confidence low --no-ignores .github/workflows
-      - name: Audit hashed runtime dependencies against current advisories
+      - name: Audit locked JavaScript and Python dependency scopes
         run: |
-          npm ci --ignore-scripts --no-audit
-          npm audit
-          uv export --frozen --no-dev --no-emit-project --format requirements-txt --output-file "$RUNNER_TEMP/runtime-requirements.txt"
-          uv run --frozen --group security pip-audit --disable-pip --no-deps --require-hashes --progress-spinner off --requirement "$RUNNER_TEMP/runtime-requirements.txt"
+          # Finish each independent audit even if another finds vulnerabilities.
+          # Any failed export or scan still fails the required security job.
+          failed=0
+          npm ci --ignore-scripts --no-audit && npm audit || failed=1
+          audit_scope() {
+            local scope="$1"
+            shift
+            local requirements="$RUNNER_TEMP/$scope-requirements.txt"
+            printf '\n--- Python security scope: %s ---\n' "$scope"
+            uv export --frozen --no-emit-project --format requirements-txt "$@" --output-file "$requirements" &&
+              uv run --frozen --group security pip-audit --disable-pip --no-deps --require-hashes --progress-spinner off --requirement "$requirements"
+          }
+          audit_scope runtime --no-dev || failed=1
+          audit_scope development-tests --only-group dev || failed=1
+          audit_scope security-tools --only-group security || failed=1
+          exit "$failed"

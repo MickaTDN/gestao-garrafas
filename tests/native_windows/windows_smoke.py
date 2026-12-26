@@ -588,11 +588,11 @@ with patch("native_windows.install.run_provision", side_effect=interrupt):
         env={**os.environ, "GVA_CI_REQUEST": str(recovery_request)},
     )
     verified = json.loads((root / "recovery-verified.json").read_text(encoding="utf-8"))
-    assert verified == {
-        "instance": current_state["instance"],
-        "version": "1.1.0",
-        "status": "verified-awaiting-IT-cutover",
-    }
+    assert verified["instance"] == current_state["instance"]
+    assert verified["version"] == "1.1.0"
+    assert verified["status"] == "verified-awaiting-IT-cutover"
+    assert verified["producer"]["status"] == "signed-unpinned"
+    assert len(verified["producer"]["source_digest"]) == 64
     # This journal intentionally survives SUCCESS: no automatic recovery cutover.
     assert json.loads((root / "maintenance.json").read_text()) == {"phase": "recovery-started"}
     assert not (root / "activation-permit").exists()

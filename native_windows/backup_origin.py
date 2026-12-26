@@ -81,6 +81,20 @@ def verify(manifest, *, required=False, trusted_keys=(), independent_anchor=None
     }
 
 
+def verify_recovery(manifest, metadata, request, *, trusted_keys=()):
+    """The same origin policy applies to both recovery entry points.
+
+    An omitted anchor retains the documented trust level; explicit invalid
+    input (including null) must never be treated as an omitted anchor.
+    """
+    if "origin_anchor" in request and request["origin_anchor"] is None:
+        raise UnsafeOperation("Âncora de origem independente inválida.")
+    return verify(
+        manifest, required=metadata.get("producer_proof") is not None,
+        trusted_keys=trusted_keys, independent_anchor=request.get("origin_anchor"),
+    )
+
+
 def trust_fingerprints(path):
     trust = json.loads(path.read_text(encoding="utf-8"))
     fingerprints = set()

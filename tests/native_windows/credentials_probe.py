@@ -18,6 +18,85 @@ from native_windows.state import update
 from native_windows.windows import SERVICES, exists, service_state, stop, uninstall
 from tests.native_windows.windows_smoke import run
 
+PRIVATE_KEYS = (
+    "signing/signing.pem", "signing/pending-reception.pem", "tls/server.key",
+    "secrets/sheet-receiver/server.key", "secrets/management-wifi/server.key",
+)
+
+
+def configure_legacy_gateways(root, release, directory):
+    """Use only the authenticated legacy package to configure all three gateways."""
+    import ipaddress
+    import socket
+    import uuid
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
+
+    from tests.wifi.certificates import certificates
+
+    if not shutil.which("openssl"):
+        os.environ["PATH"] = r"C:\Program Files\Git\usr\bin" + os.pathsep + os.environ["PATH"]
+    address = next(
+        value for value in socket.gethostbyname_ex(socket.gethostname())[2]
+        if any(ipaddress.ip_address(value) in ipaddress.ip_network(net)
+               for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+    )
+    configs = {}
+    for kind, host, port in (
+        ("publisher", "legacy-stock.synthetic.test", 8444),
+        ("receiver", "legacy-sheets.synthetic.test", 8446),
+        ("wifi", "legacy-wifi.synthetic.test", 8443),
+    ):
+        pki = directory / ("legacy-" + kind + "-pki")
+        certificates(pki, host)
+        config = {
+            "it_approved": True, "address": address, "hostname": host,
+            "port": port, "clients": [address + "/32"],
+        }
+        if kind == "receiver":
+            fingerprint = x509.load_pem_x509_certificate((pki / "device.crt").read_bytes()).fingerprint(hashes.SHA256()).hex()
+            config.update(backend_port=8767, stock_origin="https://legacy-stock.synthetic.test:8444",
+                          devices={fingerprint: str(uuid.uuid4())})
+        elif kind == "wifi":
+            config["backend_port"] = 8766
+        path = pki / "config.json"
+        path.write_text(json.dumps(config), encoding="utf-8")
+        configs[kind] = str(path)
+    # Old code must create its own keys and ACLs; never emulate a legacy DACL
+    # using the candidate's new protection routines.
+    script = """
+import json, sys
+from pathlib import Path
+from native_windows.runtime import manage
+from native_windows.publisher import configure_publisher
+from native_windows.sheet_receiver import setup as receiver
+from native_windows.management_wifi import setup as wifi
+root = Path(sys.argv[1])
+configs = json.load(sys.stdin)
+manage(root, "pending_sheet_setup")
+configure_publisher(root, Path(configs["publisher"]))
+receiver(root, {"configuration": configs["receiver"]})
+wifi(root, {"configuration": configs["wifi"]})
+"""
+    run(
+        [release / "python/python.exe", "-B", "-c", script, root],
+        input=json.dumps(configs), cwd=release / "app", text=True,
+        env={**os.environ, "GVA_NATIVE_CHANNEL": "synthetic", "PYTHONUTF8": "1",
+             "PYTHONPATH": str(release / "app"), "PYTHONNOUSERSITE": "1"},
+    )
+    assert all((root / name).is_file() for name in PRIVATE_KEYS)
+
+
+def prove_standard_user(root, release, *, legacy=False):
+    args = [
+        "powershell.exe", "-NoProfile", "-NonInteractive", "-File",
+        Path(__file__).parent / "Test-StandardUser.ps1", "-Root", root, "-Release", release,
+    ]
+    if legacy:
+        args.append("-Legacy")
+    run(args)
+
 
 def probe(directory):
     if sys.platform != "win32" or os.getenv("GITHUB_ACTIONS") != "true":
@@ -51,6 +130,13 @@ def probe(directory):
     health_http(root)
     print(f"PR #48 installation and HTTP: {time.monotonic() - started:.1f}s", flush=True)
     state = read_state(root)
+    configure_legacy_gateways(root, release, directory)
+    prove_service_acl(root, gateway_keys=True, legacy=True)
+    prove_standard_user(root, release, legacy=True)
+    key_hashes = {name: digest(root / name) for name in PRIVATE_KEYS}
+    for path in ("secrets/sheet-receiver/config.json", "secrets/management-wifi/config.json"):
+        assert "proxy_token" in json.loads((root / path).read_text())
+        (root / (path + ".new")).write_text('{"proxy_token":"synthetic-retired-token"}')
     before = credentials.legacy_roles(root)
     signed_identity = digest(root / "signing/signing.pem")
     recovery_identity = digest(root / "recovery-public.pem")
@@ -130,7 +216,16 @@ def probe(directory):
             "SELECT count(*) FROM inventory_auditevent WHERE action='synthetic.secrets.probe'"
         ).fetchone() == (1,)
     print(f"PR #48 update with two real interruptions and resumed activation: {time.monotonic() - started:.1f}s", flush=True)
-    prove_service_acl(root)
+    prove_service_acl(root, gateway_keys=True)
+    prove_standard_user(root, target / "payload")
+    assert {name: digest(root / name) for name in PRIVATE_KEYS} == key_hashes
+    from native_windows.gateway_lifecycle import approved
+    from native_windows.maintenance import backup_sources
+
+    for role in ("publisher", "receiver", "wifi"):
+        assert not approved(root, role)
+        assert service_state(SERVICES[role]) == 1
+    assert not any(name.endswith("/config.json.new") for name, _ in backup_sources(root))
     uninstall()
     root.rename(root.with_name(root.name + "-CredentialProbe"))
     program.rename(program.with_name(program.name + " Complete"))
@@ -163,13 +258,23 @@ def probe(directory):
         assert current["password"] != before[kind]["password"]
     credentials.require_clean(root)
     health_http(root)
+    prove_service_acl(root, gateway_keys=True)
+    prove_standard_user(root, rebuild / "payload")
+    assert {name: digest(root / name) for name in PRIVATE_KEYS} == key_hashes
+    for role in ("publisher", "receiver", "wifi"):
+        assert not approved(root, role)
+        assert service_state(SERVICES[role]) == 1
+    for path in ("secrets/sheet-receiver/config.json", "secrets/management-wifi/config.json"):
+        assert "proxy_token" not in json.loads((root / path).read_text())
+        assert not (root / (path + ".new")).exists()
+    print("PASS: five legacy private keys retain identity and exact service access through migration and recovery.", flush=True)
     print(f"Legacy portable recovery without source vault: {time.monotonic() - started:.1f}s", flush=True)
     uninstall()
     root.rename(root.with_name(root.name + "-LegacyRecoveryProbe"))
     recovery_program.rename(recovery_program.with_name(recovery_program.name + " Complete"))
 
 
-def prove_service_acl(root, *, archived=None, gateway_keys=False):
+def prove_service_acl(root, *, archived=None, gateway_keys=False, legacy=False):
     """Ask Windows Authz to evaluate the installed DACL for each SCM SID."""
     import ctypes
     from ctypes import wintypes as w
@@ -211,7 +316,7 @@ def prove_service_acl(root, *, archived=None, gateway_keys=False):
     manager = ptr()
     assert authz.AuthzInitializeResourceManager(1, None, None, None, None, ctypes.byref(manager))
     try:
-        paths = {kind: credentials.path_for(archived or root, kind) for kind in credentials.ROLES}
+        paths = {} if legacy else {kind: credentials.path_for(archived or root, kind) for kind in credentials.ROLES}
         if archived is not None:
             paths["postgres"] = archived / "cluster/PG_VERSION"
         keys = {}
@@ -248,7 +353,11 @@ def prove_service_acl(root, *, archived=None, gateway_keys=False):
                     )
                     try:
                         can_read = kind in allowed or service in keys.get(kind, set())
-                        for access, admitted in ((1, can_read), (2, False), (0x40000, False)):
+                        for access, admitted in (
+                            (1, can_read), (2, False), (4, False),
+                            (0x100, False), (0x10000, False),
+                            (0x40000, False), (0x80000, False),
+                        ):
                             granted, error = w.DWORD(), w.DWORD()
                             request = Request(access, None, None, 0, None)
                             reply = Reply(1, ctypes.pointer(granted), None, ctypes.pointer(error))

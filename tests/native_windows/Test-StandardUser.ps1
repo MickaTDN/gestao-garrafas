@@ -1,5 +1,5 @@
 # Disposable CI only. No execution-policy bypass and no changes on user computers.
-param([Parameter(Mandatory=$true)][string]$Root,[Parameter(Mandatory=$true)][string]$Release)
+param([Parameter(Mandatory=$true)][string]$Root,[Parameter(Mandatory=$true)][string]$Release,[switch]$Legacy)
 $ErrorActionPreference='Stop'
 try {
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Disposable CI only' }
@@ -20,8 +20,9 @@ root=Path(sys.argv[1]);output=Path(sys.argv[2])
 state=json.loads((root/'installation.json').read_text())
 with urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://127.0.0.1:'+str(state['http_port'])+'/entrar/',timeout=10) as response:
  assert response.status==200
-for name in (
- 'secrets/owner.dpapi','secrets/app.dpapi','secrets/backup-vault.dpapi',
+roles=('secrets/owner.json','secrets/app.json') if sys.argv[3] == 'legacy' else ('secrets/owner.dpapi','secrets/app.dpapi')
+for name in roles + (
+ 'secrets/backup-vault.dpapi',
  'signing/signing.pem','signing/pending-reception.pem','cluster/PG_VERSION',
  'tls/server.key','secrets/sheet-receiver/server.key','secrets/management-wifi/server.key',
 ):
@@ -35,7 +36,8 @@ output.write_text('PASS: non-admin HTTP and NTFS isolation')
 try {
  $info=New-Object System.Diagnostics.ProcessStartInfo
  $info.FileName=Join-Path $Release 'python\python.exe'
- $info.Arguments='-s -B "'+(Join-Path $probe 'probe.py')+'" "'+$Root+'" "'+(Join-Path $probe 'result.txt')+'"'
+ $form=if ($Legacy) { 'legacy' } else { 'sealed' }
+ $info.Arguments='-s -B "'+(Join-Path $probe 'probe.py')+'" "'+$Root+'" "'+(Join-Path $probe 'result.txt')+'" '+$form
  $info.UserName=$name
  $info.Domain=$env:COMPUTERNAME
  $info.Password=$password

@@ -60,3 +60,79 @@ resultados da verificação de dados, histórico e assinaturas. Deve guardar e
 assinar esse registo com a sua própria autoridade e carimbo temporal fora da GVA.
 Não existe emissão independente automática. Se faltar uma evidência antiga,
 registar a lacuna e reconciliar os registos conservados em modo de leitura.
+
+### Matriz de aceitação antes da homologação (ainda não executada)
+
+Executar numa VM Windows descartável, com snapshots e apenas dados sintéticos,
+antes de autorizar o perfil físico. Não reutilizar instalações físicas nem
+instaladores não aprovados. A prova de CI não substitui este ensaio.
+
+- **Ronda A:** os três gateways aprovados, serviços PostgreSQL/Web/Backup ativos.
+  Registar instância, máquina, boot, modo SCM, estado, PID/Job por gateway,
+  portas, hashes das configurações e dos tokens (nunca os tokens).
+- **Ronda B:** desativar oficialmente pelo menos um gateway (repetir até cobrir
+  cada um dos três). Confirmar ausência de consentimento, Start=disabled,
+  listener, Job e configuração transitória; manter os restantes aprovados.
+  O mesmo probe nas fases before/after verifica a matriz mista.
+- Em cada ronda, a tarefa SYSTEM no arranque deve terminar sem sessão iniciada;
+  exigir mudança de boot, mesma instância, serviços autorizados em execução,
+  desautorizados parados, listeners pertencentes exclusivamente ao respetivo
+  Job, PostgreSQL fora dos Jobs e nenhum resíduo de configuração antiga.
+- Realizar HTTPS **depois** do reinício, a partir de cliente de teste autorizado:
+  validação de CA/DNS, dispositivo válido, certificado revogado, sem certificado,
+  rejeição de token sintético anterior nos backends (conservar apenas em memória
+  num controlador de ensaio independente, ou proteção DPAPI da identidade SYSTEM
+  na VM descartável, nunca em ficheiro claro; não registar o valor), CSRF para gestão, recibo assinado e
+  idempotência para receção, GET-only para Stock. Guardar códigos e hashes das
+  evidências, sem chaves ou tokens. Não desativar a revogação. Qualquer falha de
+  autorização ou exposição inesperada é bloqueio.
+- Recuperar uma cópia portátil autorizada numa segunda VM, sem acesso ao DPAPI
+  nem à instalação da origem. Exigir instância e chave de assinatura idênticas,
+  chave Django e histórico preservados, credenciais PostgreSQL novas, gateways
+  desativados e nenhuma alteração ao DDN. Confrontar a evidência lógica das
+  tabelas e sequências, stock por referência, movimentos, documentos/PDFs e
+  respetivos hashes, assinaturas, recibos e propostas pendentes. Não reativar a
+  origem nem publicar os dados restaurados enquanto a conferência estiver
+  pendente.
+- A fixture de migração do PR #48 verifica as cinco chaves antes da migração,
+  após a rotação e após recuperação legada com todos os gateways previamente
+  configurados, sem os ativar automaticamente. Usar NTFS/Authz e conta comum
+  real, documentar os SIDs efetivos e preservar os hashes das chaves. A prova
+  do DDN independente continua obrigatória na validação integral.
+
+### Procedimento de recibo independente
+
+Usar os percursos oficiais recovery-preview/recovery-restore via stdin e
+fornecer origin_anchor previamente registada por canal independente. O percurso
+recover também valida a âncora e grava o nível de confiança em
+recovery-verified.json, que deve ser preservado antes do cutover. A ausência
+legítima de âncora é explicitamente signed-unpinned ou legacy e nunca equivale
+a origem autenticada; null, dados malformados ou divergência são recusados.
+
+Para homologação, exigir status=verified com âncora independente; preservar a
+cópia imutável do contentor e a prova externa correspondente. O auditor deve
+verificar independentemente a assinatura ECDSA P-256 sobre o manifesto canónico,
+incluindo o contexto de domínio definido em backup_origin.py, e calcular o
+source_digest. Verificar os hashes dos membros e do contentor e confrontar a
+prova de origem com os recibos locais e a reconciliação do destino.
+
+Registar, num documento JSON ou equivalente canónico conservado fora da GVA:
+
+| Campo obrigatório | Fonte de verificação |
+| --- | --- |
+| operation_id, source_instance, origin_spki_sha256 | Registo externo da intenção e âncora previamente preservada; ID do recibo recovery-*.json |
+| backup_sha256, source_digest | Hash independente do contentor cifrado e do manifesto lógico assinado |
+| source_version, source_package_sha256, target_package_sha256 | Manifestos assinados e pacote autorizado |
+| destination_instance, destination_machine, destination_channel | Identidade do destino recolhida independentemente |
+| completed_at_utc, evidence_hashes | Data e hashes do recibo de recuperação, estado e prova de reconciliação |
+| result, reconciled, signatures_verified | Conferência independente de dados, histórico, assinaturas e identidade; aprovado/falhado/não executado |
+| auditor_identity, auditor_signature | Assinatura separada da autoridade do auditor sobre o recibo completo |
+
+O recibo local não demonstra independência e o hash do contentor não substitui
+o source_digest. Se faltar uma evidência antiga, não produzir um novo restauro
+só para recriar um recibo: reconciliar em leitura e classificar como não
+comprovado. Sem âncora independente, sem vinculação ao destino e operação, ou
+sem reconciliação assinada, não autorizar a homologação. O percurso alternativo
+recover não emite sozinho o ID completo do recibo; usar o percurso oficial
+preview/restore para a aceitação e não apresentar o resultado alternativo como
+recibo independente. Não foi criado qualquer novo serviço de certificação.

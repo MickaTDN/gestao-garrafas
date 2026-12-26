@@ -177,3 +177,37 @@ class RetentionTests(TestCase):
             )
             prune_backups(root, 2)
             self.assertEqual(path.read_bytes(), b"only-existing-copy")
+
+
+class GatewayResidualTests(TestCase):
+    def test_only_exact_gateway_staging_files_excluded_and_originals_preserved(self):
+        from native_windows.maintenance import backup_sources, restore_material
+
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source"
+            destination = Path(directory) / "destination"
+            entries = {
+                "secrets/sheet-receiver/config.json": b'{"proxy_token":"retired","enabled":false}',
+                "secrets/sheet-receiver/config.json.new": b"retired receiver token",
+                "secrets/management-wifi/CONFIG.JSON.NEW": b"retired Wi-Fi token",
+                "secrets/management-wifi/config.json": b'{"enabled":false}',
+                "secrets/management-wifi/history.json.new": b"legitimate history",
+                "signing/signing.pem": b"legitimate signing material",
+                "tls/server.key": b"legitimate TLS key",
+            }
+            for name, value in entries.items():
+                target = source / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(value)
+            excluded = {"secrets/sheet-receiver/config.json.new", "secrets/management-wifi/CONFIG.JSON.NEW"}
+            self.assertEqual({name for name, _ in backup_sources(source)}, set(entries) - excluded)
+            destination.mkdir()
+            restore_material(source, destination)
+            for name, value in entries.items():
+                self.assertEqual((source / name).read_bytes(), value)
+                if name in excluded:
+                    self.assertFalse((destination / name).exists())
+                elif name.endswith("/config.json"):
+                    self.assertNotIn("proxy_token", json.loads((destination / name).read_text()))
+                else:
+                    self.assertEqual((destination / name).read_bytes(), value)

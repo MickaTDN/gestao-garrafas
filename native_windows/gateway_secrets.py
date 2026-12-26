@@ -15,6 +15,9 @@ from .package import UnsafeOperation, refuse_reparse
 from .state import write_json
 
 CONFIGS = {"secrets/management-wifi/config.json", "secrets/sheet-receiver/config.json"}
+# Only interrupted atomic writes of these exact configurations, not arbitrary
+# .new files or retained historical material. Never delete the originals.
+LEGACY_CONFIG_TEMP = {name.casefold() + ".new" for name in CONFIGS}
 CURRENT = re.compile(r"gva-nginx-[a-f0-9]{32}\.conf\Z")
 ADMIN = re.compile(r"gva-nginx-admin-[a-f0-9]{32}\.conf\Z")
 PREVIOUS = re.compile(r"nginx-[a-f0-9]{32}\.conf\Z")

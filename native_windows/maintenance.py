@@ -18,7 +18,13 @@ from psycopg import sql
 from . import backup_origin, credentials
 from .crypto_backup import decrypt, encrypt, stream_digest, wrap_django_key
 from .encrypted_spool import EncryptedSpool
-from .gateway_secrets import CONFIGS, cleanup_stopped, public_config, retire_legacy_tokens
+from .gateway_secrets import (
+    CONFIGS,
+    LEGACY_CONFIG_TEMP,
+    cleanup_stopped,
+    public_config,
+    retire_legacy_tokens,
+)
 from .package import UnsafeOperation, digest, refuse_reparse, verify
 from .runtime import environment, manage, read_state
 from .state import exclusive, write_json
@@ -228,6 +234,9 @@ def backup_sources(root):
         refuse_reparse(source)
         if source.is_dir():
             for child in source.rglob("*"):
+                relative = child.relative_to(root).as_posix()
+                if relative.casefold() in LEGACY_CONFIG_TEMP:
+                    continue
                 if name == "secrets" and (
                     child.name.casefold() in credentials.LEGACY
                     or child.suffix.casefold() == ".dpapi"
@@ -236,7 +245,7 @@ def backup_sources(root):
                     continue
                 refuse_reparse(child)
                 if child.is_file():
-                    yield child.relative_to(root).as_posix(), child
+                    yield relative, child
         elif source.is_file():
             yield name, source
 
@@ -289,7 +298,7 @@ def backup(root, *, recovery_envelope=None, prune=True, legacy=False):
                     add_backup_entry(handle, "secrets/django-key.portable", io.BytesIO(wrapped), len(wrapped))
                     for name, source in backup_sources(root):
                         with source.open("rb") as stream:
-                            if name in CONFIGS:
+                            if name.casefold() in CONFIGS:
                                 safe_config = json.dumps(public_config(stream), sort_keys=True).encode()
                                 stream = io.BytesIO(safe_config)
                             sha256, size = stream_digest(stream)
@@ -461,6 +470,7 @@ def restore_material(data, root):
     prefixes = ("secrets/", "signing/", "tls/", "runtime/web/documents/")
     names = {"recovery-public.pem", "backup-policy.json", "publisher.json"}
     excluded = {"secrets/" + name for name in (*credentials.LEGACY, "django-key.portable")}
+    excluded |= LEGACY_CONFIG_TEMP
     members = data.getnames() if isinstance(data, tarfile.TarFile) else (
         item.relative_to(data).as_posix() for item in data.rglob("*") if item.is_file()
     )
@@ -471,7 +481,7 @@ def restore_material(data, root):
             destination = root / name
             destination.parent.mkdir(parents=True, exist_ok=True)
             with destination.open("xb") as target, backup_member(data, name) as source:
-                if name in CONFIGS:
+                if name.casefold() in CONFIGS:
                     target.write(json.dumps(public_config(source), sort_keys=True).encode())
                 else:
                     shutil.copyfileobj(source, target)
