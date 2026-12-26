@@ -45,6 +45,7 @@ VIAddVersionKey "LegalCopyright" "Copo com Vida"
 !define MUI_PAGE_CUSTOMFUNCTION_PRE ProgramDirectoryShow
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_TEXT "Operação concluída. Consulte a informação apresentada pelo assistente para confirmar o estado dos serviços."
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
@@ -72,7 +73,7 @@ Function ShowFailure
       StrCpy $1 "O pacote não é compatível ou a assinatura não é autorizada. Confirme a versão, o canal e a origem do instalador."
       ${Break}
     ${Case} 12
-      StrCpy $1 "Há manutenção interrompida. Mantenha os serviços parados e use a recuperação com o instalador exato da cópia."
+      StrCpy $1 "Há manutenção ou recuperação pendente. Preserve os dados e contacte a informática para confirmar a fase e o procedimento autorizado."
       ${Break}
     ${Case} 13
       StrCpy $1 "Espaço livre insuficiente para concluir em segurança. Preserve os dados e reserve espaço para o programa, cópias e restauro."
@@ -250,8 +251,8 @@ Section "Instalar ou atualizar"
     Goto installer_done
   ${EndIf}
   ${If} $Result == 20
-    ; Assisted recovery has reactivated the exact original package. Existing
-    ; shortcuts, protocol handlers and uninstall registration belong to it.
+    ; Assisted recovery is isolated pending approval. Preserve existing
+    ; shortcuts, protocol handlers and uninstall registration.
     Goto installer_done
   ${EndIf}
   ${If} $Result != 0

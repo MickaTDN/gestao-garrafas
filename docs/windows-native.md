@@ -188,12 +188,14 @@ promete apagamento seguro de um SSD nem se altera BitLocker automaticamente.
    nomes/caminhos permitidos para um diretório privado; nunca extrai paths livres.
 5. Cria cluster/base novos, preserva contas, passwords, dados e chaves do arquivo.
    Compara integralmente as evidências do PostgreSQL restaurado com as do backup.
-6. Mantém os serviços desativados e o diário. A informática confere o sistema e,
+6. Após a reconciliação, a instalação fica isolada e mantém o diário. O
+   PostgreSQL local está disponível apenas para operações autorizadas de
+   reconciliação. Os serviços operacionais ficam bloqueados. A informática confere o sistema e,
    antes de aprovar o arranque, verifica identidade, sequência e **todos os recibos
    de entradas já exportados para Android** depois do backup. Não reutilizar IDs,
    aumentar contadores sem prova nem deixar duas instalações com a mesma origem.
 7. O botão administrativo de aprovação exige confirmação explícita dessa revisão.
-   Só depois autoriza arranque local. Não expõe o publicador à rede automaticamente
+   O arranque local depende também de nova validação do restauro. Não expõe o publicador à rede automaticamente
    sem DNS/firewall já aprovados. Uma recuperação pode perder trabalho posterior ao
    backup: documentar a janela e recuperar os registos necessários.
 8. Aplicar futuras atualizações pelo instalador normal, após validar a versão

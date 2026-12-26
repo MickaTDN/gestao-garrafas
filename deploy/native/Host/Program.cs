@@ -285,9 +285,9 @@ static class Program
         using var form = new Form { Text = "Manutenção — informática", Width = 620, Height = 650 };
         var layout = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, Padding = new Padding(20) }; form.Controls.Add(layout);
         layout.Controls.Add(new Label { Text = "Operações autorizadas de manutenção. Crie e recupere cópias cifradas com conferência antes da substituição.", Width = 510, Height = 60 });
-        void Button(string label, Action action) { var b = new Button { Text = label, Width = 450, Height = 45 }; b.Click += async (_, _) => { b.Enabled = false; try { await Task.Run(action); MessageBox.Show("Operação concluída."); } catch (Exception e) { MessageBox.Show(e is UserError ? e.Message : "Falha; preserve os dados e contacte a informática."); } finally { b.Enabled = true; } }; layout.Controls.Add(b); }
+        void Button(string label, Action action, bool showCompletion = true) { var b = new Button { Text = label, Width = 450, Height = 45 }; b.Click += async (_, _) => { b.Enabled = false; try { await Task.Run(action); if (showCompletion) MessageBox.Show("Operação concluída."); } catch (Exception e) { MessageBox.Show(e is UserError ? e.Message : "Falha; preserve os dados e contacte a informática."); } finally { b.Enabled = true; } }; layout.Controls.Add(b); }
         Button("Criar cópia de segurança", () => form.Invoke(() => RecoveryWizard.Show(Release, false)));
-        Button("Recuperar cópia de segurança", () => form.Invoke(() => RecoveryWizard.Show(Release, true, Directory.GetParent(Release)!.FullName)));
+        Button("Recuperar cópia de segurança", () => form.Invoke(() => RecoveryWizard.Show(Release, true, Directory.GetParent(Release)!.FullName)), showCompletion: false);
         if (Channel == "synthetic") {
             Button("Dados privados da demonstração", () => form.Invoke(() => SyntheticDemoWizard.ShowCredentials(form, Channel, Root)));
             Button("Abrir kit cifrado de demonstração", () => form.Invoke(() => SyntheticDemoWizard.OpenKit(Channel)));
@@ -300,8 +300,12 @@ static class Program
             form.Invoke(() => { if (MessageBox.Show("A informática confirmou DNS, HTTPS confiável, certificados por dispositivo, CRL e firewall restrita? Não criar encaminhamento de portas na Internet.", "Aprovação de rede", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes) Run(Release, "enable-publisher", input: new { it_network_ready = true }); });
         });
         Button("Aprovar recuperação após conferência (informática)", () => {
-            form.Invoke(() => { if (MessageBox.Show("Confirmou a integridade, a sequência Android e TODAS as entradas exportadas após o backup? A origem anterior está isolada e parada? Esta ação autoriza o arranque local da cópia recuperada.", "Conferência obrigatória", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes) Run(Release, "approve-recovery", input: new { confirmed_identity_history = true }); });
-        });
+            form.Invoke(() => {
+                if (MessageBox.Show(form, "Confirmou a integridade, a sequência Android e TODAS as entradas exportadas após o backup? A origem anterior está isolada e parada? Os serviços operacionais só arrancam após esta aprovação explícita e uma nova validação do restauro.", "Conferência obrigatória", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+                Run(Release, "approve-recovery", input: new { confirmed_identity_history = true });
+                MessageBox.Show(form, "Aprovação e nova validação concluídas. Os serviços locais da aplicação estão operacionais. O acesso pela rede exige aprovação separada.", "Recuperação aprovada");
+            });
+        }, showCompletion: false);
         Button("Preparar receção de folhas Wi-Fi (informática)", () => form.Invoke(() => {
             using var d = new OpenFileDialog { Filter = "Configuração aprovada|*.json" };
             if (d.ShowDialog() == DialogResult.OK) Run(Release, "configure-sheet-receiver", input: new { configuration = d.FileName });
@@ -369,7 +373,9 @@ static class Program
             return AutomaticUpdate(release, package);
         }
         if (Interrupted) {
-            MessageBox.Show("Há manutenção interrompida. A recuperação preserva a instalação e exige uma cópia autenticada anterior à atualização.", "Recuperação assistida", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(WizardOperation.RecoveryAwaitingApproval(Root)
+                ? WizardOperation.RecoveryPendingApproval
+                : "Há manutenção interrompida. A recuperação preserva a instalação e exige uma cópia autenticada anterior à atualização.", "Recuperação assistida", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return RecoveryWizard.Show(release, true, package) ? 20 : 1;
         }
         // Recovery has its own authenticated package gate and never bypasses it.
@@ -450,7 +456,7 @@ static class Program
                 error => error is UserError && !string.IsNullOrWhiteSpace(error.Message) ? error.Message : "A operação falhou. Preserve os dados e contacte a informática. Categoria: " + error.GetType().Name);
             phaseTimer.Stop();
             if (success) {
-                MessageBox.Show(form, isRecovery ? "Backup restaurado e verificado. Serviços bloqueados até à conferência da informática. Não há publicação automática." : "Operação concluída. Dados e chaves conservados. Abra a aplicação pelo atalho.", "Gestão Vertente Aveludada");
+                MessageBox.Show(form, isRecovery ? WizardOperation.IsolatedRecovery : "Operação concluída. Dados e chaves conservados. Abra a aplicação pelo atalho.", "Gestão Vertente Aveludada");
                 form.DialogResult = DialogResult.OK; form.Close();
             } else MessageBox.Show(form, status.Text, Installed ? "Preparação interrompida — dados preservados" : "Reveja os campos e tente novamente", MessageBoxButtons.OK, MessageBoxIcon.Error);
         };
@@ -528,10 +534,16 @@ sealed class Dashboard : Form
         var layout = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, Padding = new Padding(20) }; Controls.Add(layout);
         layout.Controls.Add(new Label { Text = "Gestão Vertente Aveludada — versão " + Program.State.GetProperty("version").GetString(), Width = 500, Height = 40 });
         string backup = Path.Combine(Program.Root, "runtime/backup/last-success.txt");
-        layout.Controls.Add(new Label { Text = File.Exists(backup) ? "Backups automáticos ativos. A informática deve verificar cópias e restauros regularmente." : "Confirme com a informática a configuração e a última cópia de segurança.", Width = 500, Height = 55 });
+        string serviceStatus = WizardOperation.RecoveryAwaitingApproval(Program.Root)
+            ? WizardOperation.Phase(Program.Root)
+            : File.Exists(Path.Combine(Program.Root, "maintenance.json")) ? "Manutenção em curso ou pendente. Confirme o estado com a informática."
+            : File.Exists(backup) ? "Existe um registo de backup anterior. A informática deve verificar cópias e restauros regularmente."
+            : "Confirme com a informática a configuração e a última cópia de segurança.";
+        layout.Controls.Add(new Label { Text = serviceStatus, Width = 500, Height = 55 });
         var open = new Button { Text = "Abrir a aplicação", Width = 250, Height = 45 };
         open.Click += (_, _) => { try {
-            if (File.Exists(Path.Combine(Program.Root, "maintenance.json"))) throw new UserError("Instalação em manutenção. Contacte a informática; não apague dados.");
+            if (File.Exists(Path.Combine(Program.Root, "maintenance.json"))) throw new UserError(
+                WizardOperation.RecoveryAwaitingApproval(Program.Root) ? WizardOperation.RecoveryPendingApproval : "Instalação em manutenção. Contacte a informática; não apague dados.");
             using var pg = new ServiceController("GVAPostgres17"); using var web = new ServiceController("GVAWeb");
             if (pg.Status != ServiceControllerStatus.Running || web.Status != ServiceControllerStatus.Running) throw new UserError("Os serviços estão a iniciar ou indisponíveis. Aguarde e contacte a informática se persistir.");
             Process.Start(new ProcessStartInfo("http://127.0.0.1:" + Program.State.GetProperty("http_port").GetInt32() + "/") { UseShellExecute = true });

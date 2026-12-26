@@ -29,8 +29,12 @@ assinatura empresarial e aprovação. Nenhum instalador é publicado por este PR
    movimentos e exportações posteriores ao backup. Esta aprovação de identidade
    e histórico, já exigida pela recuperação anterior, continua obrigatória. Alterações posteriores ao
    backup não fazem parte dessa fotografia. Não execute duas cópias da mesma origem.
-7. Aguarde a validação do novo cluster, esquema, chaves, permissões e serviços.
-   Só a conclusão **Recuperação verificada** autoriza abrir a aplicação.
+7. Aguarde a mensagem **Recuperação isolada**. Os dados foram restaurados e
+   reconciliados. O PostgreSQL local fica disponível apenas para operações
+   autorizadas de reconciliação. Os serviços operacionais ficam bloqueados.
+8. Em **Manutenção**, a informática aprova a recuperação após conferência.
+   O arranque local exige essa aprovação explícita e uma nova validação.
+   Confirme também a [prova independente de origem](windows-gateway-audit.md#procedimento-de-recibo-independente).
 
 Para reinstalar no mesmo Windows, a desinstalação conserva ProgramData e os
 backups externos. O assistente de recuperação preserva a pasta anterior e cria
@@ -58,9 +62,10 @@ simula uma recuperação desses dados nem acede remotamente ao navegador Android
 Os certificados são preservados dentro da cópia cifrada. O publicador HTTPS fica
 **desativado** após o restauro: DNS, certificados e dispositivos/mTLS dependem da
 máquina e da rede autorizada. Não se altera firewall ou política Windows. O destino
-externo antigo dos backups automáticos é desativado no novo computador; a retenção
-e a execução local diária continuam. Configure um novo destino empresarial
-aprovado antes da utilização oficial. PostgreSQL continua apenas em loopback.
+externo antigo dos backups automáticos é desativado no novo computador. A
+execução local diária e a retenção retomam após a ativação dos serviços. Configure
+um novo destino empresarial aprovado antes da utilização oficial. PostgreSQL
+continua apenas em loopback.
 
 ## Segurança e compatibilidade
 
@@ -86,8 +91,8 @@ aprovado antes da utilização oficial. PostgreSQL continua apenas em loopback.
   eliminação nem escolha automática entre duas pastas de dados.
 - Os backups automáticos também fazem um restauro de ensaio enquanto a fotografia
   privada está disponível, antes de cifrar/publicar. Não precisam da chave privada.
-- O diário bloqueia os pedidos à aplicação durante a troca; a autorização de
-  arranque para verificar a saúde dos serviços não autoriza novos movimentos.
+- O diário bloqueia os serviços operacionais durante o restauro isolado. A
+  aprovação é gravada após nova validação, antes de abrir o acesso à aplicação.
 - Retenção só elimina cópias locais com recibos de autenticação ligados ao hash.
   Cópias antigas sem esse recibo e a última cópia com restauro de ensaio verificado
   ficam protegidas. O número pode exceder o alvo de retenção para preservar essas
@@ -104,7 +109,8 @@ Em VMs descartáveis, dados fictícios, snapshots e versões assinadas para test
    assinaturas, utilizadores, chaves e contadores; verificar a pasta preservada.
 5. Desinstalar/reinstalar e recuperar; confirmar sobrevivência do backup externo.
 6. Desligar a origem; transferir só o backup/credencial para outra VM limpa; recuperar
-   sem cofre DPAPI ou ficheiro PEM da primeira VM. Comparar evidências e testar login.
+   sem cofre DPAPI ou ficheiro PEM da primeira VM. Comparar evidências, confirmar
+   que o acesso está bloqueado e testar o login após aprovação e nova validação.
 7. Repetir com `.gvabackup`/`.gvademo` antigos, usando o código original, sem editar chaves.
 8. Testar falha do restauro e corte de energia apenas em snapshots descartáveis.
    Verificar dados anteriores, diagnóstico, bloqueio e ausência de falso sucesso.

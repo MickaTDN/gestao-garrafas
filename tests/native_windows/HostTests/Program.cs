@@ -22,6 +22,16 @@ internal static class Tests
             File.Delete(Path.Combine(root, "maintenance.json")); File.WriteAllText(Path.Combine(old, "package.json"), "altered");
             refused = false; try { RetryTarget.Select(root, program, "1.1.0"); } catch { refused = true; } if (!refused) throw new Exception();
             Console.WriteLine("PASS: interrupted-copy retry selects fresh immutable attempt; preserves orphan; refuses journal and altered active manifest");
+            string journal = Path.Combine(root, "maintenance.json");
+            File.WriteAllText(journal, """{"phase":"recovery-reconciled"}""");
+            if (WizardOperation.RecoveryAwaitingApproval(root)) throw new Exception("Recovery not yet ready for approval");
+            File.WriteAllText(journal, """{"phase":"recovery-awaiting-approval"}""");
+            if (!WizardOperation.RecoveryAwaitingApproval(root) ||
+                !WizardOperation.Phase(root).Contains("nova validação") ||
+                !WizardOperation.IsolatedRecovery.Contains("Os serviços operacionais permanecem bloqueados"))
+                throw new Exception("Isolated recovery message missing");
+            File.Delete(journal);
+            if (WizardOperation.RecoveryAwaitingApproval(root)) throw new Exception("Stale recovery message");
         } finally { if (Directory.Exists(temp)) Directory.Delete(temp, true); }
         Control.CheckForIllegalCrossThreadCalls = true;
         int result = 1;
