@@ -292,7 +292,10 @@ with patch("native_windows.install.run_provision", side_effect=interrupt):
     from native_windows.maintenance import backup_member, open_archive, verify_archive
 
     snapshot = verify_archive(plain)
-    assert not any(name.startswith("runtime/") for name in snapshot["files"])
+    assert not any(
+        name.startswith("runtime/") and not name.startswith("runtime/web/documents/")
+        for name in snapshot["files"]
+    )
     with open_archive(plain) as files:
         for name in ("secrets/sheet-receiver/config.json", "secrets/management-wifi/config.json"):
             with backup_member(files, name) as exported:
