@@ -24,6 +24,9 @@ class BackupOriginTests(TestCase):
         info = backup_origin.verify(signed)
         self.assertEqual(info["status"], "signed-unpinned")
         self.assertEqual(backup_origin.verify(signed, trusted_keys={info["sha256"]})["status"], "verified")
+        known_legacy = backup_origin.verify(manifest, trusted_keys={info["sha256"]})
+        self.assertEqual(known_legacy["status"], "legacy")
+        self.assertEqual(known_legacy["known_keys"], [info["sha256"]])
         anchor = {"instance": manifest["instance"], "sha256": info["sha256"]}
         pinned = backup_origin.verify(signed, independent_anchor=anchor)
         self.assertEqual(pinned["anchor"], "operator-supplied")

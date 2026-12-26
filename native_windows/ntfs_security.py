@@ -44,6 +44,21 @@ def locked_object(path, *, directory=False, deleting=False):
     kernel.CreateFileW.restype = w.HANDLE
     kernel.CloseHandle.argtypes = [w.HANDLE]
 
+    access = 0x30080 if deleting else (0x20080 if directory else 0x80000000)
+    flags = 0x02200000 if directory else 0x00200000  # OPEN_REPARSE_POINT, optional BACKUP_SEMANTICS
+    handle = kernel.CreateFileW(str(path), access, 1, None, 3, flags, None)
+    if handle == PTR(-1).value:
+        raise UnsafeOperation("Não foi possível abrir o objeto NTFS com exclusão de escrita e remoção.")
+    try:
+        verify_object(handle, directory=directory)
+        yield handle
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def verify_object(handle, *, directory=False):
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+
     class Information(ctypes.Structure):
         _fields_ = [
             ("attributes", w.DWORD), ("created", w.FILETIME), ("accessed", w.FILETIME),
@@ -52,23 +67,33 @@ def locked_object(path, *, directory=False, deleting=False):
         ]
 
     kernel.GetFileInformationByHandle.argtypes = [w.HANDLE, ctypes.POINTER(Information)]
-    access = 0x30080 if deleting else (0x20080 if directory else 0x80000000)
-    flags = 0x02200000 if directory else 0x00200000  # OPEN_REPARSE_POINT, optional BACKUP_SEMANTICS
-    handle = kernel.CreateFileW(str(path), access, 1, None, 3, flags, None)
-    if handle == PTR(-1).value:
-        raise UnsafeOperation("Não foi possível abrir o objeto NTFS com exclusão de escrita e remoção.")
-    try:
-        info = Information()
-        if (
-            not kernel.GetFileInformationByHandle(handle, ctypes.byref(info))
-            or info.attributes & 0x400
-            or bool(info.attributes & 0x10) != directory
-            or (not directory and info.links != 1)
-        ):
-            raise UnsafeOperation("Objeto NTFS redirecionado ou com ligações físicas.")
-        yield handle
-    finally:
-        kernel.CloseHandle(handle)
+    info = Information()
+    if (
+        not kernel.GetFileInformationByHandle(handle, ctypes.byref(info))
+        or info.attributes & 0x400
+        or bool(info.attributes & 0x10) != directory
+        or (not directory and info.links != 1)
+    ):
+        raise UnsafeOperation("Objeto NTFS redirecionado ou com ligações físicas.")
+
+
+def replace_by_handle(handle, target):
+    """Atomically rename the open, verified NTFS object over a sibling."""
+    api = ctypes.WinDLL("kernel32", use_last_error=True)
+    api.SetFileInformationByHandle.argtypes = [w.HANDLE, w.DWORD, PTR, w.DWORD]
+    name = str(target.absolute()).encode("utf-16-le")
+
+    class Rename(ctypes.Structure):
+        _fields_ = [
+            ("replace", w.BOOL), ("root", w.HANDLE), ("length", w.DWORD),
+            ("name", ctypes.c_ubyte * (len(name) + 2)),
+        ]
+
+    info = Rename()
+    info.replace, info.length = True, len(name)
+    info.name[:len(name)] = name
+    if not api.SetFileInformationByHandle(handle, 3, ctypes.byref(info), ctypes.sizeof(info)):
+        raise UnsafeOperation("Não foi possível substituir atomicamente a configuração verificada.")
 
 
 def read_handle(handle, limit):

@@ -7,9 +7,31 @@ from unittest.mock import patch
 
 from native_windows import gateway_secrets
 from native_windows.package import UnsafeOperation
+from native_windows.state import write_json
 
 
 class GatewaySecretsTests(TestCase):
+    def test_legacy_hardlink_refuses_migration_and_preserves_both_originals(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "secrets/management-wifi/config.json"
+            path.parent.mkdir(parents=True)
+            original_config = b'{"proxy_token":"synthetic-retired-token"}'
+            path.write_bytes(original_config)
+            protected = root / "original.txt"
+            protected.write_bytes(b"other original bytes")
+            stage = path.with_name("config.json.new")
+            os.link(protected, stage)
+            with self.assertRaisesRegex(UnsafeOperation, "temporária inesperada"):
+                gateway_secrets.retire_legacy_tokens(root)
+            self.assertEqual(protected.read_bytes(), b"other original bytes")
+            self.assertTrue(stage.samefile(protected))
+            self.assertEqual(path.read_bytes(), original_config)
+            # Other write_json users also cannot truncate a pre-existing link.
+            write_json(path, {"replacement": 1})
+            self.assertEqual(protected.read_bytes(), b"other original bytes")
+            self.assertTrue(stage.samefile(protected))
+
     def test_each_gateway_start_gets_an_independent_token_and_cleans_up_on_failure(self):
         with (
             tempfile.TemporaryDirectory() as directory,

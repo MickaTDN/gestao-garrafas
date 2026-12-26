@@ -20,8 +20,8 @@ from .crypto_backup import decrypt, encrypt, stream_digest, wrap_django_key
 from .encrypted_spool import EncryptedSpool
 from .gateway_secrets import (
     CONFIGS,
-    LEGACY_CONFIG_TEMP,
     cleanup_stopped,
+    is_config_temporary,
     public_config,
     retire_legacy_tokens,
 )
@@ -235,7 +235,7 @@ def backup_sources(root):
         if source.is_dir():
             for child in source.rglob("*"):
                 relative = child.relative_to(root).as_posix()
-                if relative.casefold() in LEGACY_CONFIG_TEMP:
+                if is_config_temporary(relative):
                     continue
                 if name == "secrets" and (
                     child.name.casefold() in credentials.LEGACY
@@ -470,12 +470,11 @@ def restore_material(data, root):
     prefixes = ("secrets/", "signing/", "tls/", "runtime/web/documents/")
     names = {"recovery-public.pem", "backup-policy.json", "publisher.json"}
     excluded = {"secrets/" + name for name in (*credentials.LEGACY, "django-key.portable")}
-    excluded |= LEGACY_CONFIG_TEMP
     members = data.getnames() if isinstance(data, tarfile.TarFile) else (
         item.relative_to(data).as_posix() for item in data.rglob("*") if item.is_file()
     )
     for name in members:
-        if name.casefold() in excluded or name.casefold().endswith(".dpapi"):
+        if name.casefold() in excluded or name.casefold().endswith(".dpapi") or is_config_temporary(name):
             continue
         if name.startswith(prefixes) or name in names:
             destination = root / name

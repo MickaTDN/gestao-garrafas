@@ -24,6 +24,11 @@ def _public_bytes(key):
     return key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
 
 
+def key_fingerprint(private_pem):
+    key = serialization.load_pem_private_key(private_pem, password=None)
+    return hashlib.sha256(_public_bytes(key.public_key())).hexdigest()
+
+
 def sign(snapshot, private_pem):
     key = serialization.load_pem_private_key(private_pem, password=None)
     if not isinstance(key, ec.EllipticCurvePrivateKey) or not isinstance(key.curve, ec.SECP256R1):
@@ -51,7 +56,10 @@ def verify(manifest, *, required=False, trusted_keys=(), independent_anchor=None
     if proof is None:
         if required or independent_anchor is not None:
             raise UnsafeOperation("Falta a prova de origem da cópia.")
-        return {"status": "legacy", "sha256": None}
+        return {
+            "status": "legacy", "sha256": None, "known_keys": sorted(trusted_keys),
+            "source_digest": hashlib.sha256(_signed_bytes(manifest)).hexdigest(),
+        }
     try:
         if set(proof) != {"schema", "public", "signature"} or proof["schema"] != 1:
             raise ValueError

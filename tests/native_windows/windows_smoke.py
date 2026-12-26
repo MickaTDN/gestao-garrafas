@@ -594,7 +594,7 @@ with patch("native_windows.install.run_provision", side_effect=interrupt):
     assert verified["producer"]["status"] == "signed-unpinned"
     assert len(verified["producer"]["source_digest"]) == 64
     # This journal intentionally survives SUCCESS: no automatic recovery cutover.
-    assert json.loads((root / "maintenance.json").read_text()) == {"phase": "recovery-started"}
+    assert json.loads((root / "maintenance.json").read_text())["phase"] == "recovery-awaiting-approval"
     assert not (root / "activation-permit").exists()
     for kind in ("web", "backup", "publisher"):
         result = subprocess.run(["sc.exe", "start", SERVICES[kind]], capture_output=True)

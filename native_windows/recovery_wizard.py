@@ -31,6 +31,7 @@ from .maintenance import (
 )
 from .package import UnsafeOperation, digest, refuse_reparse, verify, version
 from .portable import header, matching_key, material
+from .recovery_cutover import ISOLATED, control_path, record_isolated
 from .runtime import manage, read_state
 from .state import exclusive, write_json
 from .windows import (
@@ -268,6 +269,8 @@ def prepared(root, release, manifest, request, trust_path=None):
         binding = {
             "backup": backup_hash,
             "producer": origin,
+            "recovery_mode": "isolated",
+            "operational_activation": "requires-separate-approval",
             "destination": current,
             "package": digest(release.parent / "package.json"),
             "journal": journal_hash,
@@ -277,6 +280,8 @@ def prepared(root, release, manifest, request, trust_path=None):
             "token": token,
             "sha256": binding["backup"],
             "producer": origin,
+            "recovery_mode": binding["recovery_mode"],
+            "operational_activation": binding["operational_activation"],
             "instance": state["instance"],
             "version": state["version"],
             "source_package_sha256": state["package_sha256"],
@@ -351,7 +356,7 @@ def restore(root, release, manifest, request, trust_path):
     root, release = Path(root), Path(release)
     trusted_policy = Path(trust_path).read_bytes()
     # Serialises wizard invocations outside the root that will be renamed.
-    control = root.parent / (root.name + "-RecoveryControl")
+    control = control_path(root)
     refuse_reparse(control)
     control.mkdir(exist_ok=True)
     protect(control)
@@ -491,7 +496,8 @@ def restore(root, release, manifest, request, trust_path):
             with backup_member(data, "database.dump") as dump:
                 pg_tool(root, "pg_restore", state["database"], stdin=dump)
             with connection(root) as conn:
-                if not matching_evidence(evidence(conn), saved["evidence"]):
+                actual = evidence(conn)
+                if not matching_evidence(actual, saved["evidence"]):
                     raise UnsafeOperation(
                         "O restauro não corresponde ao backup. Arranque recusado."
                     )
@@ -515,38 +521,17 @@ def restore(root, release, manifest, request, trust_path):
             except Exception as error:
                 vault_failed = True
                 raise UnsafeOperation("Não foi possível configurar o cofre local. Mantenha os serviços parados, guarde a credencial original e contacte a informática.") from error
-            manage(
-                root,
-                "shell",
-                "-c",
-                "from inventory.models import AuditEvent; AuditEvent.objects.create(action='native.recovery.verified', details="
-                + repr(
-                    {
-                        "backup_sha256": summary["sha256"],
-                        "authorization": "Windows administrator",
-                        "producer": summary.get("producer"),
-                        "previous_preserved": preserved.name if previous else None,
-                    }
-                )
-                + ")",
-            )
             manage(root, "check", "--fail-level", "WARNING")
-            mark("recovery-activation")
-            stop_all()
-            (root / "activation-permit").write_text(str(release))
-            activate(root, demand=True)
-            health_http(root)
-            (root / "activation-permit").unlink()
-            enable_autostart(root)
-            record.update(
-                phase="completed", restored_instance=source["instance"], network_enabled=False,
-                completed_at=datetime.now(timezone.utc).isoformat(),
+            mark("recovery-reconciled")
+            record_isolated(
+                root, control, operation, source=source, origin=summary["producer"],
+                backup_sha256=summary["sha256"], expected=saved["evidence"], actual=actual,
+                previous_preserved=preserved.name if previous else None,
             )
-            write_json(root / ("recovery-" + operation + ".json"), record)
             pending.unlink()
-            (root / "maintenance.json").unlink()
             return {
-                "status": "verified-and-running",
+                "status": ISOLATED,
+                "operation": operation,
                 "previous_preserved": preserved.name if previous else None,
             }
         except Exception as error:

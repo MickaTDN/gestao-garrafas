@@ -73,10 +73,12 @@ def service(root, kind, stop_file):
         raise UnsafeOperation("Versão/pacote inconsistentes; arranque recusado.")
     if state.get("package_sha256") != digest(release.parent / "package.json"):
         raise UnsafeOperation("O código não corresponde ao pacote instalado; arranque recusado.")
-    permit = root / "activation-permit"
-    permitted = permit.is_file() and permit.read_text() == state["release"]
-    if kind != "postgres" and (root / "maintenance.json").exists() and not permitted:
-        raise UnsafeOperation("Arranque bloqueado por manutenção incompleta.")
+    journal = root / "maintenance.json"
+    if kind != "postgres" and journal.exists():
+        permit = root / "activation-permit"
+        recovery = json.loads(journal.read_text()).get("phase", "").startswith("recovery-")
+        if recovery or not permit.is_file() or permit.read_text() != state["release"]:
+            raise UnsafeOperation("Arranque bloqueado por manutenção ou recuperação incompleta.")
     if kind != "postgres":
         from .credentials import require_clean
 

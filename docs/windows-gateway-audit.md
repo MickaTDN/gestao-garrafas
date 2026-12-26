@@ -102,12 +102,23 @@ instaladores não aprovados. A prova de CI não substitui este ensaio.
 
 ### Procedimento de recibo independente
 
-Usar os percursos oficiais recovery-preview/recovery-restore via stdin e
-fornecer origin_anchor previamente registada por canal independente. O percurso
-recover também valida a âncora e grava o nível de confiança em
-recovery-verified.json, que deve ser preservado antes do cutover. A ausência
-legítima de âncora é explicitamente signed-unpinned ou legacy e nunca equivale
-a origem autenticada; null, dados malformados ou divergência são recusados.
+Os percursos `recover` e `recovery-restore` entregam um restauro isolado com
+PostgreSQL local para conferência. `recovery-preview` informa que a operação
+exige aprovação separada. Conservar `recovery-verified.json` e o diário. A
+contraprova do recibo fica no diretório `RecoveryControl` reservado à informática.
+
+Fornecer `origin_anchor` previamente registada por canal independente.
+`approve-recovery` só abre o diário após nova comparação da prova lógica,
+verificação do pacote e conferência explícita da informática. Para prova
+`signed-unpinned` ou `legacy`, a autoridade já autorizada do pacote pode
+atestar evidência histórica recolhida separadamente. A entrada JSON por stdin
+de `approve-recovery` inclui `confirmed_identity_history: true` e
+`historical_receipt`, a assinatura ECDSA P-256/SHA-256 em Base64 dos bytes
+canónicos do recibo local, com o prefixo de domínio definido em
+`recovery_cutover.py`. A assinatura vale para aquela cópia, destino, operação
+e reconciliação. Exigir a conferência independente antes de pedir a assinatura
+pelos meios existentes da autoridade. Preservar instalações isoladas antigas
+que tenham apenas o recibo anterior para avaliação com a cópia original.
 
 Para homologação, exigir status=verified com âncora independente; preservar a
 cópia imutável do contentor e a prova externa correspondente. O auditor deve
@@ -120,7 +131,7 @@ Registar, num documento JSON ou equivalente canónico conservado fora da GVA:
 
 | Campo obrigatório | Fonte de verificação |
 | --- | --- |
-| operation_id, source_instance, origin_spki_sha256 | Registo externo da intenção e âncora previamente preservada; ID do recibo recovery-*.json |
+| operation_id, source_instance, origin_spki_sha256 | Registo externo da intenção e âncora previamente preservada, ID em recovery-verified.json |
 | backup_sha256, source_digest | Hash independente do contentor cifrado e do manifesto lógico assinado |
 | source_version, source_package_sha256, target_package_sha256 | Manifestos assinados e pacote autorizado |
 | destination_instance, destination_machine, destination_channel | Identidade do destino recolhida independentemente |
@@ -131,8 +142,5 @@ Registar, num documento JSON ou equivalente canónico conservado fora da GVA:
 O recibo local não demonstra independência e o hash do contentor não substitui
 o source_digest. Se faltar uma evidência antiga, não produzir um novo restauro
 só para recriar um recibo: reconciliar em leitura e classificar como não
-comprovado. Sem âncora independente, sem vinculação ao destino e operação, ou
-sem reconciliação assinada, não autorizar a homologação. O percurso alternativo
-recover não emite sozinho o ID completo do recibo; usar o percurso oficial
-preview/restore para a aceitação e não apresentar o resultado alternativo como
-recibo independente. Não foi criado qualquer novo serviço de certificação.
+comprovado. A homologação exige âncora independente, vinculação ao destino e
+operação, e evidência externa da reconciliação.

@@ -134,9 +134,13 @@ def probe(directory):
     prove_service_acl(root, gateway_keys=True, legacy=True)
     prove_standard_user(root, release, legacy=True)
     key_hashes = {name: digest(root / name) for name in PRIVATE_KEYS}
-    for path in ("secrets/sheet-receiver/config.json", "secrets/management-wifi/config.json"):
+    legacy_configs = ("secrets/sheet-receiver/config.json", "secrets/management-wifi/config.json")
+    for path in legacy_configs:
         assert "proxy_token" in json.loads((root / path).read_text())
-        (root / (path + ".new")).write_text('{"proxy_token":"synthetic-retired-token"}')
+    protected_fixture = directory / "legacy-token-link-original.txt"
+    protected_fixture.write_bytes(b'{"proxy_token":"synthetic-retired-token"}')
+    staged_link = root / (legacy_configs[0] + ".new")
+    os.link(protected_fixture, staged_link)
     before = credentials.legacy_roles(root)
     signed_identity = digest(root / "signing/signing.pem")
     recovery_identity = digest(root / "recovery-public.pem")
@@ -151,6 +155,18 @@ def probe(directory):
     original_backup = max((root / "backups").glob("gva-*.gvabackup"), key=lambda file: file.stat().st_mtime_ns)
     legacy_backup = directory / "legacy-original.gvabackup"
     shutil.copyfile(original_backup, legacy_backup)
+    from native_windows.gateway_secrets import retire_legacy_tokens
+
+    before_probe = digest(root / legacy_configs[0])
+    try:
+        retire_legacy_tokens(root)
+        raise AssertionError("Legacy hardlink was accepted")
+    except UnsafeOperation as error:
+        assert "temporária inesperada" in str(error)
+    assert staged_link.samefile(protected_fixture)
+    assert protected_fixture.read_bytes() == b'{"proxy_token":"synthetic-retired-token"}'
+    assert digest(root / legacy_configs[0]) == before_probe
+    staged_link.unlink()  # Only the hardlink owned by this disposable probe.
     print(f"PR #48 backup and rehearsal: {time.monotonic() - backup_started:.1f}s", flush=True)
     journal = root / "maintenance.json"
     started = time.monotonic()
@@ -248,7 +264,28 @@ def probe(directory):
         **request, "token": view["token"], "confirmed": True, "source_offline": True,
         "confirmed_identity_history": True,
     }, policy)
-    assert outcome["status"] == "verified-and-running"
+    assert outcome["status"] == "verified-awaiting-IT-cutover"
+    assert service_state(SERVICES["web"]) == 1
+    from native_windows.recover import approve_recovery
+
+    try:
+        approve_recovery(root, {"confirmed_identity_history": True})
+        raise AssertionError("An unanchored legacy backup was authorized")
+    except UnsafeOperation as error:
+        assert "Origem sem prova independente" in str(error)
+    import base64
+
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    from native_windows.recovery_cutover import CONTEXT, canonical
+
+    isolated = json.loads((root / "recovery-verified.json").read_text())
+    authority = serialization.load_pem_private_key((directory / "signing.pem").read_bytes(), password=None)
+    signature = authority.sign(CONTEXT + canonical(isolated), ec.ECDSA(hashes.SHA256()))
+    approve_recovery(root, {
+        "confirmed_identity_history": True, "historical_receipt": base64.b64encode(signature).decode(),
+    })
     assert read_state(root)["instance"] == state["instance"]
     assert digest(root / "signing/signing.pem") == signed_identity
     assert digest(root / "recovery-public.pem") == recovery_identity

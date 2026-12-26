@@ -2,6 +2,7 @@
 
 import json
 import os
+import tempfile
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -11,17 +12,25 @@ from .package import UnsafeOperation, refuse_reparse
 
 def write_json(path, value, *, durable=False):
     path = Path(path)
-    temporary = path.with_name(path.name + ".new")
-    with temporary.open("w", encoding="utf-8") as stream:
-        json.dump(value, stream, ensure_ascii=False, sort_keys=True)
-        stream.flush()
-        os.fsync(stream.fileno())
-    if durable and os.name == "nt":
-        from .quarantine import durable_move
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=".gva-json-", delete=False,
+        ) as stream:
+            temporary = Path(stream.name)
+            json.dump(value, stream, ensure_ascii=False, sort_keys=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if durable and os.name == "nt":
+            from .quarantine import durable_move
 
-        durable_move(temporary, path, replace=True)
-    else:
-        os.replace(temporary, path)
+            durable_move(temporary, path, replace=True)
+        else:
+            os.replace(temporary, path)
+        temporary = None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 @contextmanager

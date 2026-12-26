@@ -73,6 +73,7 @@ class RecoveryWizardTests(TestCase):
             "version": self.old["version"],
             "source_package_sha256": self.old["package_sha256"],
             "package_sha256": "target-manifest-hash",
+            "producer": {"status": "legacy", "sha256": None},
         }
         self.request = {
             "confirmed": True,
@@ -120,6 +121,7 @@ class RecoveryWizardTests(TestCase):
                 calls[name] = stack.enter_context(patch("native_windows.recovery_wizard." + name))
             for name in ("check_acl", "admit_trees", "verify_sealed_tree", "restore_archived_tree"):
                 calls[name] = stack.enter_context(patch("native_windows.quarantine." + name))
+            stack.enter_context(patch("native_windows.recovery_cutover.material_fingerprint", return_value="b" * 64))
             calls["seal_archived_tree"] = stack.enter_context(patch("native_windows.quarantine.seal_archived_tree"))
             stack.enter_context(patch("native_windows.quarantine.inventory", return_value={}))
             stack.enter_context(patch("native_windows.quarantine.durable_move", side_effect=lambda old, new, replace=False: old.replace(new) if replace else old.rename(new)))
@@ -142,7 +144,7 @@ class RecoveryWizardTests(TestCase):
 
     def test_replacement_preserves_old_cluster_and_disables_machine_specific_publication(self):
         (self.data / "secrets/backup-vault.dpapi").write_bytes(b"synthetic machine-bound vault")
-        with self.boundaries():
+        with self.boundaries() as calls:
             result = restore(
                 self.root,
                 self.release,
@@ -150,14 +152,16 @@ class RecoveryWizardTests(TestCase):
                 self.request,
                 self.root / "package-policy.json",
             )
-        self.assertEqual(result["status"], "verified-and-running")
+        self.assertEqual(result["status"], "verified-awaiting-IT-cutover")
+        calls["activate"].assert_not_called()
+        calls["enable_autostart"].assert_not_called()
         self.assertEqual(
             (self.parent / result["previous_preserved"] / "cluster/precious").read_bytes(),
             b"confirmed-data-and-history",
         )
         self.assertFalse(json.loads((self.root / "publisher.json").read_text())["enabled"])
         self.assertIsNone(json.loads((self.root / "backup-policy.json").read_text())["copy_to"])
-        self.assertFalse((self.root / "maintenance.json").exists())
+        self.assertEqual(json.loads((self.root / "maintenance.json").read_text())["phase"], "recovery-awaiting-approval")
         self.assertFalse((self.root / "activation-permit").exists())
         self.assertFalse((self.root / "runtime/wifi/approved").exists())
         self.assertFalse((self.root / "runtime/receiver/approved").exists())
@@ -225,10 +229,10 @@ class RecoveryWizardTests(TestCase):
         self.assertFalse((self.root / "maintenance.json").exists())
         self.assertTrue((self.root / "cluster/precious").is_file())
 
-    def test_restore_and_activation_failure_restore_original_cluster_without_secret_diagnostics(
+    def test_restore_failure_restores_original_cluster_without_secret_diagnostics(
         self,
     ):
-        for point in ("pg_tool", "create_cluster", "health_http"):
+        for point in ("pg_tool", "create_cluster", "grants"):
             with self.subTest(point=point), self.boundaries(failing=point):
                 with self.assertRaises(UnsafeOperation) as caught:
                     restore(
@@ -307,6 +311,7 @@ class RecoveryWizardTests(TestCase):
 
     def test_failed_rollback_keeps_maintenance_gate(self):
         with self.boundaries() as calls:
+            calls["pg_tool"].side_effect = RuntimeError("restore fails first")
             calls["health_http"].side_effect = RuntimeError("private")
             with self.assertRaisesRegex(UnsafeOperation, "necessária assistência"):
                 restore(
@@ -335,7 +340,7 @@ class RecoveryWizardTests(TestCase):
         self.assertEqual((self.root / "cluster/precious").read_bytes(), b"confirmed-data-and-history")
 
     def test_failed_tree_is_sealed_before_original_acl_is_restored(self):
-        with self.boundaries(failing="health_http") as calls:
+        with self.boundaries(failing="grants") as calls:
             with self.assertRaises(UnsafeOperation):
                 restore(self.root, self.release, self.manifest, self.request, self.root / "package-policy.json")
             self.assertEqual(calls["seal_archived_tree"].call_count, 2)

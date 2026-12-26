@@ -1,22 +1,24 @@
 """Real encrypted synthetic archives; only Windows/SQL boundaries are mocked."""
 
+import base64
 import io
 import json
 import tarfile
 import tempfile
 import uuid
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest import TestCase
 from unittest.mock import patch
 
-from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from native_windows import backup_origin
 from native_windows.crypto_backup import create_recovery_key, encrypt, wrap_django_key
 from native_windows.package import UnsafeOperation, digest, regular_tree
-from native_windows.recover import recover
+from native_windows.recover import approve_recovery, recover
+from native_windows.recovery_cutover import CONTEXT, canonical, control_path
 
 
 class RecoverOriginTests(TestCase):
@@ -36,9 +38,12 @@ class RecoverOriginTests(TestCase):
         self.release = self.parent / "program/releases/1.0.0/payload"
         self.release.mkdir(parents=True)
         package = self.release.parent / "package.json"
-        package.write_text("synthetic signed package")
+        package.write_text(json.dumps({"version": "1.0.0", "channel": "synthetic"}))
         self.trust = self.parent / "trusted-policy.json"
-        self.trust.write_text("{}")
+        self.authority = ec.generate_private_key(ec.SECP256R1())
+        self.trust.write_text(json.dumps({"public_key": self.authority.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo,
+        ).decode()}))
         self.key = self.parent / "recovery.pem"
         self.key.write_bytes(self.pem)
         self.state = {
@@ -97,6 +102,7 @@ class RecoverOriginTests(TestCase):
         with ExitStack() as stack:
             for target in (
                 "native_windows.recover.administrator", "native_windows.recover.protect",
+                "native_windows.quarantine.check_acl",
                 "native_windows.gateway_lifecycle.assert_reconciled",
                 "native_windows.recovery_wizard.check_other_archives",
                 "native_windows.windows.exists", "native_windows.windows.free_port",
@@ -150,6 +156,22 @@ class RecoverOriginTests(TestCase):
         self.call(archive, {"origin_anchor": self.anchor}, expected="verified")
         self.call(archive, {}, expected="signed-unpinned")
 
+    def test_preview_identifies_isolation_and_separate_operational_approval(self):
+        from native_windows.recovery_wizard import preview
+
+        root = self.parent / "unused-destination"
+        request = {
+            "archive": str(self.archive(self.signed)),
+            "recovery_key": str(self.key), "recovery_password": self.phrase,
+            "origin_anchor": self.anchor,
+        }
+        with patch("native_windows.recovery_wizard.administrator"), patch("native_windows.recovery_wizard.protect"):
+            result = preview(root, self.release, self.manifest, request, self.trust)
+        self.assertEqual(result["producer"]["status"], "verified")
+        self.assertEqual(result["recovery_mode"], "isolated")
+        self.assertEqual(result["operational_activation"], "requires-separate-approval")
+        self.assertFalse(root.exists())
+
     def test_invalid_fingerprint_malformed_null_and_other_instance_fail_before_restore(self):
         archive = self.archive(self.signed)
         for anchor in (None, {}, "", {**self.anchor, "sha256": "0" * 64},
@@ -186,3 +208,108 @@ class RecoverOriginTests(TestCase):
         archive = self.archive(self.snapshot, signed=False)
         self.call(archive, {}, expected="legacy")
         self.call(archive, {"origin_anchor": self.anchor})
+
+    @contextmanager
+    def approval_boundaries(self):
+        with ExitStack() as stack:
+            operations = {}
+            for name in (
+                "recover.administrator", "quarantine.check_acl", "gateway_lifecycle.assert_reconciled",
+                "gateway_lifecycle.revoke_all", "install.wait_database", "install.health_http",
+                "runtime.manage", "maintenance.connection", "maintenance.validate_material",
+                "package.verify",
+                "windows.assert_service_ownership", "windows.native", "windows.service_state",
+                "windows.activate", "windows.enable_autostart", "windows.disable_all", "windows.stop_all",
+            ):
+                operations[name] = stack.enter_context(patch("native_windows." + name))
+            stack.enter_context(patch(
+                "native_windows.ntfs_security.handle_sddl", return_value="O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)",
+            ))
+            stack.enter_context(patch("native_windows.quarantine.operator_sid", return_value="TEST-OPERATOR"))
+            operations["package.verify"].return_value = self.manifest
+            yield operations
+
+    def historical_signature(self, root):
+        receipt = json.loads((root / "recovery-verified.json").read_text())
+        return base64.b64encode(self.authority.sign(CONTEXT + canonical(receipt), ec.ECDSA(hashes.SHA256()))).decode()
+
+    def test_only_separate_authenticated_cutover_releases_services_and_consumes_operation(self):
+        root = self.call(self.archive(self.signed), {"origin_anchor": self.anchor}, expected="verified")
+        with (
+            self.approval_boundaries() as calls,
+            patch("native_windows.recover.evidence", return_value=self.snapshot["evidence"]),
+        ):
+            approve_recovery(root, {"confirmed_identity_history": True})
+            calls["windows.activate"].assert_called_once_with(root, demand=True)
+            self.assertFalse((root / "maintenance.json").exists())
+            self.assertFalse((root / "activation-permit").exists())
+            with self.assertRaises(UnsafeOperation):
+                approve_recovery(root, {"confirmed_identity_history": True})
+            self.assertEqual(calls["windows.activate"].call_count, 1)
+
+    def test_legacy_and_unpinned_need_independent_receipt_and_cannot_replay_it(self):
+        first = self.call(self.archive(self.snapshot, signed=False), {}, expected="legacy")
+        second = self.call(self.archive(self.signed), {}, expected="signed-unpinned")
+        receipt = self.historical_signature(first)
+        with self.approval_boundaries() as calls:
+            for root, values in ((first, {}), (second, {}), (second, {"historical_receipt": receipt}),
+                                 (first, {"historical_receipt": base64.b64encode(bytes(64)).decode()})):
+                with self.subTest(root=root.name, values=bool(values)), self.assertRaises(UnsafeOperation):
+                    approve_recovery(root, {"confirmed_identity_history": True, **values})
+            calls["windows.activate"].assert_not_called()
+        with (
+            self.approval_boundaries() as calls,
+            patch("native_windows.recover.evidence", return_value=self.snapshot["evidence"]),
+        ):
+            approve_recovery(first, {"confirmed_identity_history": True, "historical_receipt": receipt})
+            calls["windows.activate"].assert_called_once_with(first, demand=True)
+            approval = json.loads((first / "recovery-approved.json").read_text())
+            self.assertEqual(approval["authorization"], "historical-receipt")
+
+    def test_cutover_refuses_modified_receipt_missing_reconciliation_and_changed_database(self):
+        root = self.call(self.archive(self.signed), {"origin_anchor": self.anchor}, expected="verified")
+        path = root / "recovery-verified.json"
+        original = path.read_bytes()
+        receipt = json.loads(original)
+        private = control_path(root) / (receipt["operation"] + ".json")
+        with self.approval_boundaries() as calls:
+            path.write_text(json.dumps({**receipt, "backup_sha256": "0" * 64}))
+            with self.assertRaises(UnsafeOperation):
+                approve_recovery(root, {"confirmed_identity_history": True})
+            path.write_bytes(original)
+            private.unlink()
+            with self.assertRaises(UnsafeOperation):
+                approve_recovery(root, {"confirmed_identity_history": True})
+            private.write_bytes(original)
+            with (
+                patch("native_windows.recover.evidence", return_value={"different": 1}),
+                self.assertRaisesRegex(UnsafeOperation, "mudaram após a reconciliação"),
+            ):
+                approve_recovery(root, {"confirmed_identity_history": True})
+            calls["windows.activate"].assert_not_called()
+            self.assertTrue((root / "maintenance.json").exists())
+
+    def test_interruption_during_operational_start_restores_the_gate(self):
+        root = self.call(self.archive(self.signed), {"origin_anchor": self.anchor}, expected="verified")
+        with (
+            self.approval_boundaries() as calls,
+            patch("native_windows.recover.evidence", return_value=self.snapshot["evidence"]),
+        ):
+            calls["windows.activate"].side_effect = RuntimeError("interrupted startup")
+            with self.assertRaises(RuntimeError):
+                approve_recovery(root, {"confirmed_identity_history": True})
+            calls["windows.disable_all"].assert_called()
+            calls["windows.stop_all"].assert_called()
+            self.assertTrue((root / "maintenance.json").is_file())
+            self.assertFalse((root / "activation-permit").exists())
+
+    def test_isolated_service_refuses_an_old_activation_permit(self):
+        from native_windows.runtime import service
+
+        root = self.call(self.archive(self.signed), {"origin_anchor": self.anchor}, expected="verified")
+        (root / "activation-permit").write_text(str(self.release))
+        with (
+            patch("native_windows.runtime.__file__", str(self.release / "app/native_windows/runtime.py")),
+            self.assertRaisesRegex(UnsafeOperation, "recuperação incompleta"),
+        ):
+            service(root, "web", root / "synthetic-stop")
