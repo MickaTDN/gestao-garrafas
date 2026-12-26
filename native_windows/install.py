@@ -69,6 +69,8 @@ def prepare_acl(root):
         path = root / name
         path.mkdir(parents=True, exist_ok=True)
         protect(path, rights)
+        if name in {"runtime/publisher", "runtime/receiver", "runtime/wifi"}:
+            native(["icacls.exe", path, "/setowner", "*S-1-5-32-544"])
     private = root / "secrets"
     native(["icacls.exe", private, "/setowner", "*S-1-5-32-544"])
     native(["icacls.exe", private, "/grant:r", f"NT SERVICE\\{SERVICES['postgres']}:RX"])
@@ -206,8 +208,10 @@ def initial(root, release, manifest, request, trust_path):
         free_port(port)
     if request.get("db_port", 55432) == request.get("http_port", 8765):
         raise UnsafeOperation("As portas da base e da aplicação devem ser diferentes.")
+    from .gateway_lifecycle import assert_reconciled
     from .windows import exists
 
+    assert_reconciled(root)
     if any(exists(name) for name in SERVICES.values()):
         raise UnsafeOperation("Já existem serviços com estes nomes; nenhum foi alterado.")
     root.mkdir(parents=True, exist_ok=True)

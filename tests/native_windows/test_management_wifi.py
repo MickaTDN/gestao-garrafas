@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
-from native_windows.management_wifi import approved, render, setup
+from native_windows.management_wifi import render, setup
 from native_windows.package import UnsafeOperation
 
 
@@ -28,12 +28,6 @@ class ManagementWifiTests(TestCase):
             "clients": ["192.168.20.50/32"],
             "proxy_token": "a" * 64,
         }
-
-    def test_defaults_off_and_runtime_approval_not_inside_backup_secrets(self):
-        self.assertFalse(approved(self.root))
-        (self.root / "runtime/wifi").mkdir(parents=True)
-        (self.root / "runtime/wifi/approved").write_text("approved")
-        self.assertTrue(approved(self.root))
 
     def test_render_separates_stock_and_never_retries_mutating_requests(self):
         text = render(self.root, self.root, self.config)

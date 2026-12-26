@@ -87,6 +87,10 @@ class RecoveryWizardTests(TestCase):
 
             stack.enter_context(patch("native_windows.recovery_wizard.prepared", prepared))
             calls = {}
+            for name in ("assert_reconciled", "suspend", "restore_intent"):
+                calls[name] = stack.enter_context(patch("native_windows.gateway_lifecycle." + name))
+            calls["suspend"].return_value = []
+            stack.enter_context(patch("native_windows.gateway_secrets.cleanup_stopped"))
             for name in (
                 "administrator",
                 "assert_service_ownership",

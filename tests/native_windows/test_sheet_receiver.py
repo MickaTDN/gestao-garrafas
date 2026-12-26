@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from native_windows.package import UnsafeOperation
 from native_windows.publisher import render as render_publisher
-from native_windows.sheet_receiver import approved, control, prepare_account, render
+from native_windows.sheet_receiver import approved, prepare_account, render
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -126,26 +126,6 @@ class SheetReceiverProfileTests(TestCase):
         self.assertIn("connect-src 'self' https://sheets.synthetic.test:8446;", after)
         self.assertNotIn("proxy_pass", after)
         self.assertIn("limit_except GET", after)
-
-    def test_activation_requires_explicit_it_approval_and_failure_removes_marker(self):
-        (self.root / "runtime/receiver").mkdir(parents=True)
-        with (
-            patch("native_windows.sheet_receiver.administrator"),
-            patch("native_windows.sheet_receiver.stop"),
-            patch("native_windows.sheet_receiver.native"),
-        ):
-            with self.assertRaises(UnsafeOperation):
-                control(self.root, {"enable": True})
-            self.assertFalse(approved(self.root))
-            with patch("native_windows.windows.service_state", return_value=1):
-                with self.assertRaises(UnsafeOperation):
-                    control(self.root, {"enable": True, "it_network_ready": True})
-            self.assertFalse(approved(self.root))
-            with patch("native_windows.windows.service_state", return_value=4):
-                control(self.root, {"enable": True, "it_network_ready": True})
-            self.assertTrue(approved(self.root))
-            control(self.root, {"enable": False})
-            self.assertFalse(approved(self.root))
 
     def test_opt_in_on_older_installation_adds_only_exact_receiver_read_grants(self):
         with patch("native_windows.sheet_receiver.native") as command:

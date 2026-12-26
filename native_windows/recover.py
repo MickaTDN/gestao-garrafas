@@ -32,9 +32,11 @@ def recover(root, release, manifest, request, trust_path):
         raise UnsafeOperation(
             "A recuperação exige uma pasta NOVA; nenhum dado existente foi substituído."
         )
+    from .gateway_lifecycle import assert_reconciled
     from .recovery_wizard import check_other_archives
 
     check_other_archives(root)
+    assert_reconciled(root)
     root.mkdir(parents=True, exist_ok=True)
     protect(root)
     write_json(root / "maintenance.json", {"phase": "recovery-started"})
@@ -82,6 +84,7 @@ def recover(root, release, manifest, request, trust_path):
         state["program_dir"] = str(Path(release).parents[2])
         state["uninstalled"] = False
         write_json(root / "installation.json", state)
+        assert_reconciled(root)
         try:
             configure(root, release, create=True)
             prepare_acl(root)
@@ -172,6 +175,7 @@ def approve_recovery(root, request):
 
 def repair_program(root, release, manifest):
     """Replace program files with an exact signed package, without reseeding/migrating."""
+    from .gateway_lifecycle import assert_reconciled
     from .install import health_http
     from .maintenance import UpdateActions
     from .runtime import manage
@@ -198,6 +202,7 @@ def repair_program(root, release, manifest):
         try:
             disable_all()
             stop_all()
+            assert_reconciled(root)
             write_json(root / "installation.json", state)
             configure(root, release, create=bool(state.get("uninstalled")))
             actions.backup_and_restore_check()

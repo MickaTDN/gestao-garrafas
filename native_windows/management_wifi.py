@@ -10,42 +10,19 @@ from pathlib import Path
 from .package import UnsafeOperation, refuse_reparse
 from .runtime import environment, read_state
 from .state import exclusive, write_json
-from .windows import SERVICES, administrator, configure, native, protect, stop
+from .windows import SERVICES, administrator, configure, native, protect
 
 
 def owns_listener(port, pid):
-    """Never send the proxy secret to a different process on a reused local port."""
-    import ctypes
-    import socket
-    import struct
+    from .gateway_lifecycle import listeners
 
-    api = ctypes.WinDLL("iphlpapi").GetExtendedTcpTable
-    api.argtypes = [
-        ctypes.c_void_p,
-        ctypes.POINTER(ctypes.c_uint32),
-        ctypes.c_int,
-        ctypes.c_uint32,
-        ctypes.c_uint32,
-        ctypes.c_uint32,
-    ]
-    api.restype = ctypes.c_uint32
-    size = ctypes.c_uint32()
-    if api(None, ctypes.byref(size), True, 2, 3, 0) not in (0, 122):
-        raise UnsafeOperation("Não foi possível verificar o processo do backend.")
-    buffer = ctypes.create_string_buffer(size.value)
-    if api(buffer, ctypes.byref(size), True, 2, 3, 0):
-        return False
-    count = struct.unpack_from("<I", buffer.raw)[0]
-    for index in range(count):
-        row = struct.unpack_from("<6I", buffer.raw, 4 + index * 24)
-        if row[0] == 2 and socket.ntohs(row[2] & 0xFFFF) == port and row[5] == pid:
-            return True
-    return False
+    return (port, pid) in listeners()
 
 
 def approved(root):
-    # Runtime approvals are deliberately excluded from backups/restores (PR25).
-    return (Path(root) / "runtime/wifi/approved").is_file()
+    from .gateway_lifecycle import approved as scm_approved
+
+    return scm_approved(root, "wifi")
 
 
 def render(root, release, config):
@@ -146,6 +123,9 @@ def setup(root, request):
             refuse_reparse(source.parent / name)
             if not (source.parent / name).is_file():
                 raise UnsafeOperation("Certificado/chave/CRL em falta.")
+        from .gateway_lifecycle import assert_reconciled
+
+        assert_reconciled(root, ("wifi",))
         configure(
             root,
             release,
@@ -163,6 +143,7 @@ def setup(root, request):
         runtime = root / "runtime/wifi"
         runtime.mkdir(exist_ok=True)
         protect(runtime, [("wifi", "M")])
+        native(["icacls.exe", runtime, "/setowner", "*S-1-5-32-544"])
         for kind in ("client_body", "proxy", "fastcgi", "scgi", "uwsgi"):
             (runtime / kind).mkdir(exist_ok=True)
         # Add only this account's exact grants; preserve sibling receiver ACLs.
@@ -188,41 +169,14 @@ def setup(root, request):
 
 
 def control(root, request):
-    administrator()
-    root = Path(root)
-    with exclusive(root):
-        marker = root / "runtime/wifi/approved"
-        marker.unlink(missing_ok=True)
-        stop(SERVICES["wifi"])
-        native(["sc.exe", "config", SERVICES["wifi"], "start=", "disabled"])
-        if request.get("enable") is not True:
-            return
-        if request.get("it_network_ready") is not True or (root / "maintenance.json").exists():
-            raise UnsafeOperation(
-                "Confirme DNS, certificados individuais, CRL e firewall aprovada."
-            )
-        marker.write_text("approved")
-        try:
-            native(["sc.exe", "config", SERVICES["wifi"], "start=", "delayed-auto"])
-            native(["sc.exe", "start", SERVICES["wifi"]])
-            from .windows import service_state
+    from .gateway_lifecycle import control as scm_control
 
-            for _ in range(120):
-                status = service_state(SERVICES["wifi"])
-                if status == 4:
-                    break
-                if status == 1:
-                    raise UnsafeOperation("O serviço Wi-Fi terminou durante o arranque.")
-                time.sleep(0.5)
-            else:
-                raise UnsafeOperation("O serviço Wi-Fi não ficou disponível.")
-        except Exception:
-            marker.unlink(missing_ok=True)
-            native(["sc.exe", "config", SERVICES["wifi"], "start=", "disabled"])
-            raise
+    root = Path(root)
+    scm_control(root, "wifi", request, lambda config: render(root, Path(read_state(root)["release"]), config))
 
 
 def start(root, stop_file):
+    from .gateway_lifecycle import admit_start, backend_authorized, wait_frontend
     from .gateway_secrets import runtime_config
 
     root = Path(root)
@@ -231,8 +185,9 @@ def start(root, stop_file):
     state = read_state(root)
     release = Path(state["release"])
     config = json.loads((root / "secrets/management-wifi/config.json").read_text())
+    consent = admit_start(root, "wifi", config)
     runtime = root / "runtime/wifi"
-    with runtime_config(runtime, config, lambda value: render(root, release, value)) as (config, path):
+    with runtime_config(runtime, "wifi", config, lambda value: render(root, release, value)) as (config, path):
         args = [str(release / "nginx/nginx.exe"), "-p", str(runtime) + "/", "-c", str(path)]
         subprocess.run(
             [*args, "-t"], check=True, timeout=20, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
@@ -240,6 +195,7 @@ def start(root, stop_file):
         env = environment(root)
         env["DJANGO_SETTINGS_MODULE"] = "config.native_wifi"
         env["GVA_GATEWAY_TOKEN"] = config["proxy_token"]
+        env["GVA_GATEWAY_CONSENT"] = consent
         processes = []
         try:
             backend = subprocess.Popen(
@@ -281,9 +237,10 @@ def start(root, stop_file):
                 [*args, "-g", "daemon off;"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
             )
             processes.append(proxy)
+            wait_frontend("wifi", config["port"], proxy)
             Path(str(stop_file) + ".ready").write_text("ready")
             while not Path(stop_file).exists():
-                if any(p.poll() is not None for p in processes):
+                if not backend_authorized("wifi", consent) or any(p.poll() is not None for p in processes):
                     raise UnsafeOperation("O acesso Wi-Fi parou.")
                 time.sleep(0.5)
         finally:

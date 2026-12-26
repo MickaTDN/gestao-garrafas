@@ -18,7 +18,7 @@ from psycopg import sql
 from . import backup_origin, credentials
 from .crypto_backup import decrypt, encrypt, stream_digest, wrap_django_key
 from .encrypted_spool import EncryptedSpool
-from .gateway_secrets import CONFIGS, public_config, retire_legacy_tokens
+from .gateway_secrets import CONFIGS, cleanup_stopped, public_config, retire_legacy_tokens
 from .package import UnsafeOperation, digest, refuse_reparse, verify
 from .runtime import environment, manage, read_state
 from .state import exclusive, write_json
@@ -594,7 +594,11 @@ class UpdateActions:
         disable_all()
 
     def stop(self):
+        from .gateway_lifecycle import assert_reconciled
+
         stop_all()
+        assert_reconciled(self.root)
+        cleanup_stopped(self.root)
 
     def database_start(self):
         # Launch only the existing PG17 service, still DISABLED for the next boot.
@@ -624,6 +628,9 @@ class UpdateActions:
         # Called ONLY before entering migrate; no reverse migrations or restore over live data.
         if credentials.legacy_present(self.root):
             raise UnsafeOperation("O código anterior necessita de ficheiros claros. Recuperação controlada necessária.")
+        from .gateway_lifecycle import assert_reconciled
+
+        assert_reconciled(self.root)
         if read_state(self.root) != self.old:
             raise UnsafeOperation("Estado alterado: recuperação automática recusada.")
         original = self.release

@@ -237,7 +237,10 @@ def resume(root, release, manifest, request, trust_path):
             request["recovery_password"],
             (root / "recovery-public.pem").read_bytes(),
         )
+        from .gateway_lifecycle import assert_reconciled
+
         disabled_services(previous)
+        assert_reconciled(root)
         for port in ports:
             free_port(port)
         try:

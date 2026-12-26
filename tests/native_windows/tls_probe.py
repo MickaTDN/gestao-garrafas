@@ -83,3 +83,7 @@ def main(root, directory):
     print(
         "PASS: native trusted HTTPS, device mTLS, revoked/missing certificate rejection, static GET-only, private-data exclusion and PG loopback."
     )
+
+    from tests.native_windows.gateway_job_probe import exercise
+
+    exercise(Path(root), "publisher")

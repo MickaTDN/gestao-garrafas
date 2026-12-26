@@ -106,6 +106,7 @@ class InitialResumeTests(TestCase):
         key = self.root.parent / "original.pem"
         key.write_text("fixture-private")
         with ExitStack() as stack:
+            stack.enter_context(patch("native_windows.gateway_lifecycle.assert_reconciled"))
             mocks = {
                 name: stack.enter_context(patch.object(initial_resume, name))
                 for name in (

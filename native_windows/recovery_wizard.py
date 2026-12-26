@@ -344,6 +344,8 @@ def check_other_archives(root):
 
 
 def restore(root, release, manifest, request, trust_path):
+    from .gateway_lifecycle import assert_reconciled, restore_intent, suspend
+    from .gateway_secrets import cleanup_stopped
     from .quarantine import check_acl, durable_move, restore_archived_tree
 
     administrator()
@@ -416,6 +418,7 @@ def restore(root, release, manifest, request, trust_path):
         previous_inventory = None
         owns_journal = False
         vault_failed = False
+        previous_intent = []
         check_other_archives(root)
         try:
             if previous:
@@ -429,10 +432,14 @@ def restore(root, release, manifest, request, trust_path):
                         owns_journal = True
                     disable_all()
                     stop_all()
+                    assert_reconciled(root)
+                    cleanup_stopped(root)
+                    previous_intent = suspend(root)
                     write_json(pending, record, durable=True)
                     owns_journal = True
                 previous_inventory = archive_installation(root, preserved, control, operation, "preserved")
             else:
+                assert_reconciled(root)
                 write_json(pending, record, durable=True)
                 root.mkdir(exist_ok=False)
             root.mkdir(exist_ok=True)
@@ -472,6 +479,7 @@ def restore(root, release, manifest, request, trust_path):
                 "uninstalled": False,
             }
             write_json(root / "installation.json", state)
+            assert_reconciled(root)
             configure(root, release, create=not registered)
             prepare_acl(root)
             credentials.initialize(root, django_key)
@@ -554,6 +562,7 @@ def restore(root, release, manifest, request, trust_path):
                         archive_installation(root, failed, control, operation, "failed")
                     durable_move(preserved, root)
                     restore_archived_tree(root, previous_inventory)
+                    assert_reconciled(root)
                     if previous.get("uninstalled"):
                         from .windows import uninstall
 
@@ -565,6 +574,7 @@ def restore(root, release, manifest, request, trust_path):
                             create=not any(exists(name) for name in SERVICES.values()),
                         )
                     if not previous.get("uninstalled"):
+                        restore_intent(root, previous_intent)
                         # Original cluster and keys are untouched. Verify schema before resuming.
                         native(["sc.exe", "config", SERVICES["postgres"], "start=", "demand"])
                         native(["sc.exe", "start", SERVICES["postgres"]])

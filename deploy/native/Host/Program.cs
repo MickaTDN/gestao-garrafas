@@ -546,11 +546,22 @@ sealed class NativeService : ServiceBase
 {
     readonly string kind;
     Process? child;
+    bool IsGateway => kind is "publisher" or "receiver" or "wifi";
     volatile bool stopping;
     string stopFile = "";
     public NativeService(string kind)
     { this.kind = kind; ServiceName = kind switch { "postgres" => "GVAPostgres17", "web" => "GVAWeb", "backup" => "GVABackup", "publisher" => "GVAPublisher", "receiver" => "GVASheetReceiver", "wifi" => "GVAManagementWifi", _ => throw new ArgumentException("Serviço inválido") }; CanShutdown = true; }
     protected override void OnStart(string[] args)
+    {
+        if (IsGateway) GatewayJob.Enter(ServiceName);
+        try { StartChild(); }
+        catch {
+            if (IsGateway) Environment.Exit(1067);
+            throw;
+        }
+    }
+
+    void StartChild()
     {
         RequestAdditionalTime(120000);
         stopFile = Path.Combine(Program.Root, "runtime", kind, "stop-" + Guid.NewGuid().ToString("N"));
@@ -563,8 +574,13 @@ sealed class NativeService : ServiceBase
         string errorFile = Path.Combine(Program.Root, "runtime", kind, "last-error.txt");
         child.ErrorDataReceived += (_, e) => { if (e.Data != null) try { if (!File.Exists(errorFile) || new System.IO.FileInfo(errorFile).Length < 131072) File.AppendAllText(errorFile, e.Data + Environment.NewLine); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } };
         child.BeginErrorReadLine();
+        child.Exited += (_, _) => {
+            if (stopping) return;
+            if (IsGateway) Environment.Exit(1067);
+            ExitCode = 1067;
+            Stop();
+        };
         child.EnableRaisingEvents = true;
-        child.Exited += (_, _) => { if (!stopping) { ExitCode = 1067; Stop(); } };
         var deadline = DateTime.UtcNow.AddSeconds(kind == "postgres" ? 240 : 100);
         var extend = DateTime.UtcNow;
         while (!File.Exists(stopFile + ".ready"))
@@ -582,6 +598,15 @@ sealed class NativeService : ServiceBase
     protected override void OnStop()
     {
         stopping = true;
+        try { StopChild(); }
+        catch {
+            if (IsGateway) Environment.Exit(1067);
+            throw;
+        }
+    }
+
+    void StopChild()
+    {
         try { RequestAdditionalTime(100000); } catch (InvalidOperationException) { /* Windows shutdown; WAL remains durable. */ }
         File.WriteAllText(stopFile, "stop");
         // Never forcibly kill the database. PostgreSQL fast shutdown rolls back only

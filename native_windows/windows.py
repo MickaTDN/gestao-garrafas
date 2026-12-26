@@ -203,24 +203,12 @@ def stop_all():
 
 
 def enabled_services(root):
+    from .gateway_lifecycle import CONFIG, approved
+
     for kind in ("postgres", "web", "backup", "publisher", "receiver", "wifi"):
-        if kind == "receiver":
-            from .sheet_receiver import approved
-
-            if not approved(root):
-                continue
-        if kind == "wifi":
-            from .management_wifi import approved
-
-            if not approved(root):
-                continue
+        if kind in CONFIG and not approved(root, kind):
+            continue
         name = SERVICES[kind]
-        if kind == "publisher":
-            import json
-
-            config = Path(root) / "publisher.json"
-            if not config.is_file() or json.loads(config.read_text()).get("enabled") is not True:
-                continue
         if exists(name):
             yield kind, name
 
@@ -231,7 +219,11 @@ def enable_autostart(root):
 
 
 def activate(root, *, demand=False):
+    from .gateway_lifecycle import CONFIG, assert_reconciled
+
     for kind, name in enabled_services(root):
+        if kind in CONFIG and service_state(name) == 1:
+            assert_reconciled(root, (kind,))
         mode = "demand" if demand else "auto" if kind == "postgres" else "delayed-auto"
         native(["sc.exe", "config", name, "start=", mode])
         state = service_state(name)

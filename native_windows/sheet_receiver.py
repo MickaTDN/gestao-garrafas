@@ -15,13 +15,15 @@ from .package import UnsafeOperation, refuse_reparse
 from .receiver_policy import origin
 from .runtime import environment, manage, read_state
 from .state import exclusive, write_json
-from .windows import SERVICES, administrator, configure, exists, native, protect, stop
+from .windows import SERVICES, administrator, configure, exists, native, protect
 
 TLS_FILES = ("server-chain.crt", "server.key", "device-ca.crt", "device-ca.crl")
 
 
 def approved(root):
-    return (Path(root) / "runtime/receiver/approved").is_file()
+    from .gateway_lifecycle import approved as scm_approved
+
+    return scm_approved(root, "receiver")
 
 
 def prepare_account(root):
@@ -147,6 +149,9 @@ def setup(root, request):
             refuse_reparse(source.parent / name)
             if not (source.parent / name).is_file():
                 raise UnsafeOperation("Certificados/CRL em falta.")
+        from .gateway_lifecycle import assert_reconciled
+
+        assert_reconciled(root, ("receiver",))
         configure(root, release, create=not exists(SERVICES["receiver"]), only="receiver")
         prepare_account(root)
         target.mkdir()
@@ -158,6 +163,7 @@ def setup(root, request):
         runtime = root / "runtime/receiver"
         runtime.mkdir(exist_ok=True)
         protect(runtime, [("receiver", "M")])
+        native(["icacls.exe", runtime, "/setowner", "*S-1-5-32-544"])
         for kind in ("client_body", "proxy", "fastcgi", "scgi", "uwsgi", "tmp"):
             (runtime / kind).mkdir(exist_ok=True)
         manage(
@@ -173,41 +179,14 @@ def setup(root, request):
 
 
 def control(root, request):
-    administrator()
-    root = Path(root)
-    with exclusive(root):
-        marker = root / "runtime/receiver/approved"
-        marker.unlink(missing_ok=True)
-        stop(SERVICES["receiver"])
-        native(["sc.exe", "config", SERVICES["receiver"], "start=", "disabled"])
-        if request.get("enable") is not True:
-            return
-        if request.get("it_network_ready") is not True or (root / "maintenance.json").exists():
-            raise UnsafeOperation(
-                "Confirme DNS, certificados individuais, CRL e firewall restrita aprovados."
-            )
-        marker.write_text("approved")
-        try:
-            native(["sc.exe", "config", SERVICES["receiver"], "start=", "delayed-auto"])
-            native(["sc.exe", "start", SERVICES["receiver"]])
-            from .windows import service_state
+    from .gateway_lifecycle import control as scm_control
 
-            for _ in range(120):
-                status = service_state(SERVICES["receiver"])
-                if status == 4:
-                    break
-                if status == 1:
-                    raise UnsafeOperation("O serviço de receção terminou durante o arranque.")
-                time.sleep(0.5)
-            else:
-                raise UnsafeOperation("A receção não ficou disponível.")
-        except Exception:
-            marker.unlink(missing_ok=True)
-            native(["sc.exe", "config", SERVICES["receiver"], "start=", "disabled"])
-            raise
+    root = Path(root)
+    scm_control(root, "receiver", request, lambda config: render(root, Path(read_state(root)["release"]), config))
 
 
 def start(root, stop_file):
+    from .gateway_lifecycle import admit_start, backend_authorized, wait_frontend
     from .gateway_secrets import runtime_config
 
     root = Path(root)
@@ -215,13 +194,14 @@ def start(root, stop_file):
         raise UnsafeOperation("Receção Wi-Fi desativada; exige aprovação no destino.")
     release = Path(read_state(root)["release"])
     config = json.loads((root / "secrets/sheet-receiver/config.json").read_text())
+    consent = admit_start(root, "receiver", config)
     runtime = root / "runtime/receiver"
 
     def phase(value):
         write_json(runtime / "startup.json", {"phase": value})
 
     phase("render")
-    with runtime_config(runtime, config, lambda value: render(root, release, value)) as (config, path):
+    with runtime_config(runtime, "receiver", config, lambda value: render(root, release, value)) as (config, path):
         args = [str(release / "nginx/nginx.exe"), "-p", str(runtime) + "/", "-c", str(path)]
         phase("nginx_validation")
         subprocess.run(
@@ -231,6 +211,7 @@ def start(root, stop_file):
         env.update(
             DJANGO_SETTINGS_MODULE="config.native_sheet_receiver",
             GVA_GATEWAY_TOKEN=config["proxy_token"],
+            GVA_GATEWAY_CONSENT=consent,
             TMP=str(runtime / "tmp"),
             TEMP=str(runtime / "tmp"),
         )
@@ -277,10 +258,11 @@ def start(root, stop_file):
                 [*args, "-g", "daemon off;"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
             )
             processes.append(proxy)
+            wait_frontend("receiver", config["port"], proxy)
             phase("running")
             Path(str(stop_file) + ".ready").write_text("ready")
             while not Path(stop_file).exists():
-                if any(p.poll() is not None for p in processes):
+                if not backend_authorized("receiver", consent) or any(p.poll() is not None for p in processes):
                     raise UnsafeOperation("A receção Wi-Fi parou.")
                 time.sleep(0.5)
         finally:

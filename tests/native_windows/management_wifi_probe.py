@@ -63,5 +63,9 @@ def main(root, directory):
                 raise AssertionError("Private service exposed")
         except OSError:
             pass
+    from tests.native_windows.gateway_job_probe import exercise, refuse_stale_port
+
+    exercise(root, "wifi")
     control(root, {"enable": False})
+    refuse_stale_port(root, "wifi", "127.0.0.1", 8766)
     assert not (Path(root) / "runtime/wifi/approved").exists()
