@@ -257,6 +257,7 @@ def prepared(root, release, manifest, request, trust_path=None):
                 anchors = backup_origin.trust_fingerprints(local_trust)
         origin = backup_origin.verify(
             saved, required=metadata.get("producer_proof") is not None, trusted_keys=anchors,
+            independent_anchor=request.get("origin_anchor"),
         )
         django_key = credentials.portable_key(data, pem, phrase)
         portable_password = None
@@ -281,6 +282,7 @@ def prepared(root, release, manifest, request, trust_path=None):
             "producer": origin,
             "instance": state["instance"],
             "version": state["version"],
+            "source_package_sha256": state["package_sha256"],
             "target_version": manifest["version"],
             "package_sha256": binding["package"],
             "created_at": metadata.get("created_at"),
@@ -411,6 +413,10 @@ def restore(root, release, manifest, request, trust_path):
             "phase": "validated",
             "backup_sha256": summary["sha256"],
             "producer": summary.get("producer"),
+            "source_instance": summary["instance"],
+            "source_version": summary["version"],
+            "source_package_sha256": summary["source_package_sha256"],
+            "target_package_sha256": summary["package_sha256"],
             "previous_preserved": preserved.name if previous else None,
         }
         # Only known service configurations are ever changed. A fresh destination
@@ -536,7 +542,8 @@ def restore(root, release, manifest, request, trust_path):
             (root / "activation-permit").unlink()
             enable_autostart(root)
             record.update(
-                phase="completed", restored_instance=source["instance"], network_enabled=False
+                phase="completed", restored_instance=source["instance"], network_enabled=False,
+                completed_at=datetime.now(timezone.utc).isoformat(),
             )
             write_json(root / ("recovery-" + operation + ".json"), record)
             pending.unlink()

@@ -553,8 +553,10 @@ sealed class NativeService : ServiceBase
     { this.kind = kind; ServiceName = kind switch { "postgres" => "GVAPostgres17", "web" => "GVAWeb", "backup" => "GVABackup", "publisher" => "GVAPublisher", "receiver" => "GVASheetReceiver", "wifi" => "GVAManagementWifi", _ => throw new ArgumentException("Serviço inválido") }; CanShutdown = true; }
     protected override void OnStart(string[] args)
     {
-        if (IsGateway) GatewayJob.Enter(ServiceName);
-        try { StartChild(); }
+        try {
+            if (IsGateway) GatewayJob.Enter(ServiceName);
+            StartChild();
+        }
         catch {
             if (IsGateway) Environment.Exit(1067);
             throw;

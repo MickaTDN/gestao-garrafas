@@ -14,7 +14,7 @@ class BackupOriginTests(TestCase):
             serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption(),
         )
         manifest = {
-            "instance": "fictitious-origin", "version": "1.0.0", "package_sha256": "manifest",
+            "instance": "dcde3b72-3e98-4dcb-b9bb-2733913d6c1c", "version": "1.0.0", "package_sha256": "manifest",
             "files": {"database.dump": {"size": 1, "sha256": "file"}}, "evidence": {"rows": 1},
         }
         self.assertEqual(backup_origin.verify(manifest)["status"], "legacy")
@@ -24,6 +24,15 @@ class BackupOriginTests(TestCase):
         info = backup_origin.verify(signed)
         self.assertEqual(info["status"], "signed-unpinned")
         self.assertEqual(backup_origin.verify(signed, trusted_keys={info["sha256"]})["status"], "verified")
+        anchor = {"instance": manifest["instance"], "sha256": info["sha256"]}
+        pinned = backup_origin.verify(signed, independent_anchor=anchor)
+        self.assertEqual(pinned["anchor"], "operator-supplied")
+        self.assertEqual(pinned["source_digest"], info["source_digest"])
+        for invalid in ("", {**anchor, "sha256": "0" * 64}, {**anchor, "instance": "0" * 32}):
+            with self.subTest(anchor=invalid), self.assertRaises(UnsafeOperation):
+                backup_origin.verify(signed, independent_anchor=invalid)
+        with self.assertRaises(UnsafeOperation):
+            backup_origin.verify(manifest, independent_anchor=anchor)
         with self.assertRaises(UnsafeOperation):
             backup_origin.verify(signed, trusted_keys={"an independently known different origin"})
         for field in ("evidence", "instance", "version", "package_sha256", "files"):

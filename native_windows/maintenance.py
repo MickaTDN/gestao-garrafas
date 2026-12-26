@@ -347,6 +347,7 @@ def backup(root, *, recovery_envelope=None, prune=True, legacy=False):
                 "authenticated": True,
                 "restore_verified": True,
                 "producer_sha256": origin["sha256"],
+                "source_digest": origin["source_digest"],
             },
         )
         destination = config.get("copy_to")

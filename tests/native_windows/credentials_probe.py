@@ -169,12 +169,12 @@ def probe(directory):
     recovery_program.rename(recovery_program.with_name(recovery_program.name + " Complete"))
 
 
-def prove_service_acl(root, *, archived=None):
+def prove_service_acl(root, *, archived=None, gateway_keys=False):
     """Ask Windows Authz to evaluate the installed DACL for each SCM SID."""
     import ctypes
     from ctypes import wintypes as w
 
-    from native_windows.quarantine import security
+    from native_windows.quarantine import operator_sid, security
     from native_windows.windows import assert_service_ownership
 
     assert_service_ownership(read_state(root)["release"])
@@ -211,6 +211,23 @@ def prove_service_acl(root, *, archived=None):
     manager = ptr()
     assert authz.AuthzInitializeResourceManager(1, None, None, None, None, ctypes.byref(manager))
     try:
+        paths = {kind: credentials.path_for(archived or root, kind) for kind in credentials.ROLES}
+        if archived is not None:
+            paths["postgres"] = archived / "cluster/PG_VERSION"
+        keys = {}
+        if gateway_keys:
+            keys = {
+                "signing/signing.pem": {"web", "backup", "receiver", "wifi"},
+                "signing/pending-reception.pem": {"web", "backup", "receiver", "wifi"},
+                "tls/server.key": {"publisher", "backup"},
+                "secrets/sheet-receiver/server.key": {"receiver", "backup"},
+                "secrets/management-wifi/server.key": {"wifi", "backup"},
+            }
+            owners = {"BA", "SY", operator_sid()}
+            for name in keys:
+                path = root / name
+                assert security(path).split("G:", 1)[0].removeprefix("O:") in owners, name
+                paths[name] = path
         by_role = {
             "postgres": set(), "web": {"app"}, "backup": {"owner"}, "publisher": set(),
             "wifi": {"app"}, "receiver": {"app"},
@@ -222,18 +239,16 @@ def prove_service_acl(root, *, archived=None):
             assert advapi.ConvertStringSidToSidW(credentials._service_sid(SERVICES[service]), ctypes.byref(sid))
             try:
                 assert authz.AuthzInitializeContextFromSid(2, sid, manager, None, Luid(), None, ctypes.byref(context))
-                paths = {kind: credentials.path_for(archived or root, kind) for kind in credentials.ROLES}
-                if archived is not None:
-                    paths["postgres"] = archived / "cluster/PG_VERSION"
                 for kind, path in paths.items():
-                    if archived is None:
+                    if archived is None and kind in credentials.ROLES:
                         credentials._verify_acl(path, kind)
                     descriptor = ptr()
                     assert advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
                         security(path), 1, ctypes.byref(descriptor), None,
                     )
                     try:
-                        for access, admitted in ((1, kind in allowed), (2, False)):
+                        can_read = kind in allowed or service in keys.get(kind, set())
+                        for access, admitted in ((1, can_read), (2, False), (0x40000, False)):
                             granted, error = w.DWORD(), w.DWORD()
                             request = Request(access, None, None, 0, None)
                             reply = Reply(1, ctypes.pointer(granted), None, ctypes.pointer(error))
@@ -241,7 +256,9 @@ def prove_service_acl(root, *, archived=None):
                                 0, context, ctypes.byref(request), None, descriptor,
                                 None, 0, ctypes.byref(reply), None,
                             )
-                            assert (error.value, granted.value) == ((0, access) if admitted else (5, 0))
+                            assert (error.value, granted.value) == ((0, access) if admitted else (5, 0)), (
+                                service, kind, access, error.value, granted.value,
+                            )
                     finally:
                         kernel.LocalFree(descriptor)
             finally:

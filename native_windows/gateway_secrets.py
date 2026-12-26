@@ -16,6 +16,7 @@ from .state import write_json
 
 CONFIGS = {"secrets/management-wifi/config.json", "secrets/sheet-receiver/config.json"}
 CURRENT = re.compile(r"gva-nginx-[a-f0-9]{32}\.conf\Z")
+ADMIN = re.compile(r"gva-nginx-admin-[a-f0-9]{32}\.conf\Z")
 PREVIOUS = re.compile(r"nginx-[a-f0-9]{32}\.conf\Z")
 PRINCIPALS = {"S-1-5-32-544": "BA", "S-1-5-18": "SY"}
 RIGHTS = {"BA": {"FA", "0X1F01FF"}, "SY": {"FA", "0X1F01FF"}}
@@ -48,12 +49,12 @@ def _check_acl(sddl, sid, *, directory=False, legacy=False, owner=None):
         raise UnsafeOperation("DACL transitória não protegida.")
     seen = set()
     allowed = {**RIGHTS, sid: {"0X1301BF"}}
-    ace_flags_allowed = {"", "OICI", "CIOI"} if directory else ({"", "ID"} if legacy else {""})
+    ace_flags_allowed = {"OICI", "CIOI"} if directory else ({"", "ID"} if legacy else {""})
     for ace in re.findall(r"\(([^()]*)\)", opener + entries):
         kind, ace_flags, mask, object_, inherited_type, principal = ace.split(";")
         principal = PRINCIPALS.get(principal, principal)
         if (
-            kind != "A" or ace_flags not in ace_flags_allowed or object_ or inherited_type
+            kind != "A" or ace_flags not in ace_flags_allowed or object_ or inherited_type or principal in seen
             or mask.upper() not in allowed.get(principal, set())
         ):
             raise UnsafeOperation("ACL do ficheiro transitório não autorizada.")
@@ -134,6 +135,8 @@ def _cleanup(runtime, sid):
         name = path.name.casefold()
         if CURRENT.fullmatch(name):
             _remove(path, sid)
+        elif ADMIN.fullmatch(name):
+            _remove(path, sid, owner="BA")
         elif name == "nginx.conf" or PREVIOUS.fullmatch(name):
             _remove(path, sid, legacy=True)
         elif name.startswith(("gva-nginx-", "nginx-")) and name.endswith(".conf"):
@@ -154,7 +157,8 @@ def runtime_config(runtime, role, config, render, *, token=True, administrative=
     owner = "BA" if administrative else sid
     if token:
         config = {**config, "proxy_token": secrets.token_hex(32)}
-    path = runtime / ("gva-nginx-" + uuid4().hex + ".conf")
+    prefix = "gva-nginx-admin-" if administrative else "gva-nginx-"
+    path = runtime / (prefix + uuid4().hex + ".conf")
     with _runtime(runtime, sid):
         _cleanup(runtime, sid)
         _create(path, sid, render(config).encode("utf-8"), owner=owner)

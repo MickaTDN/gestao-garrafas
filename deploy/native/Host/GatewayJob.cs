@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 
@@ -47,11 +48,36 @@ static class GatewayJob
     static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
     [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+    [DllImport("advapi32.dll")] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+
+    static void CheckPreviousProcesses(SecurityIdentifier sid)
+    {
+        // A pre-upgrade gateway with the same virtual account may be outside a
+        // Job and may not have opened a listener. Check before spawning children.
+        foreach (string name in new[] { "GVA.Native", "python", "nginx" }) {
+            foreach (var process in Process.GetProcessesByName(name)) {
+                using (process) {
+                    if (process.Id == Environment.ProcessId) continue;
+                    var handle = OpenProcess(0x1000, false, process.Id);
+                    if (handle == IntPtr.Zero) continue;
+                    try {
+                        if (!OpenProcessToken(handle, 8, out var token)) continue;
+                        try {
+                            using var owner = new WindowsIdentity(token);
+                            if (sid.Equals(owner.User))
+                                throw new UserError("Existe um processo anterior do gateway por reconciliar.");
+                        } finally { CloseHandle(token); }
+                    } finally { CloseHandle(handle); }
+                }
+            }
+        }
+    }
 
     internal static void Enter(string service)
     {
         using var identity = WindowsIdentity.GetCurrent();
-        string sid = identity.User?.Value ?? throw new UserError("Identidade do gateway indisponível.");
+        var sid = identity.User ?? throw new UserError("Identidade do gateway indisponível.");
         if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
             $"D:P(A;;GA;;;SY)(A;;0x4;;;BA)(A;;GA;;;{sid})", 1, out var descriptor, IntPtr.Zero))
             throw new UserError("A segurança do Job do gateway não pôde ser definida.");
@@ -79,5 +105,6 @@ static class GatewayJob
 
         // Intentional process-lifetime handle. Closing it while this supervisor
         // belongs to the job would terminate the service itself.
+        CheckPreviousProcesses(sid);
     }
 }

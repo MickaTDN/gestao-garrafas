@@ -216,19 +216,6 @@ with patch("native_windows.install.run_provision", side_effect=interrupt):
         "-c",
         (Path(__file__).parent / "operation_fixture.py").read_text(encoding="utf-8"),
     )
-    run(
-        [
-            "powershell.exe",
-            "-NoProfile",
-            "-NonInteractive",
-            "-File",
-            Path(__file__).parent / "Test-StandardUser.ps1",
-            "-Root",
-            root,
-            "-Release",
-            release,
-        ]
-    )
 
     def export_stock(filename):
         manage(
@@ -251,6 +238,22 @@ with patch("native_windows.install.run_provision", side_effect=interrupt):
     from tests.native_windows.management_wifi_probe import main as management_wifi_probe
 
     management_wifi_probe(root, directory)
+    from tests.native_windows.credentials_probe import prove_service_acl
+
+    prove_service_acl(root, gateway_keys=True)
+    run(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            Path(__file__).parent / "Test-StandardUser.ps1",
+            "-Root",
+            root,
+            "-Release",
+            release,
+        ]
+    )
     tls_before = {
         path.name: path.read_bytes() for path in (root / "tls").iterdir() if path.is_file()
     }
@@ -286,6 +289,14 @@ with patch("native_windows.install.run_provision", side_effect=interrupt):
         encrypted = backup(root)
     plain = directory / "verified.tar"
     decrypt(encrypted, plain, key.read_bytes(), phrase)
+    from native_windows.maintenance import backup_member, open_archive, verify_archive
+
+    snapshot = verify_archive(plain)
+    assert not any(name.startswith("runtime/") for name in snapshot["files"])
+    with open_archive(plain) as files:
+        for name in ("secrets/sheet-receiver/config.json", "secrets/management-wifi/config.json"):
+            with backup_member(files, name) as exported:
+                assert "proxy_token" not in json.load(exported)
     restore_check(root, plain)
     plain.unlink()
     activate(root)
@@ -531,8 +542,6 @@ with patch("native_windows.install.run_provision", side_effect=interrupt):
     interrupted = root.parent / outcome["previous_preserved"]
     assert (interrupted / "maintenance.json").is_file()
     assert (interrupted / "cluster/PG_VERSION").is_file()
-    from tests.native_windows.credentials_probe import prove_service_acl
-
     prove_service_acl(root, archived=interrupted)
     assert view["producer"]["status"] == "verified"
     assert (interrupted / "signing/signing.pem").read_bytes() == key_before

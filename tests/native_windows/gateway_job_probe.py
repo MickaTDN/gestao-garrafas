@@ -100,6 +100,9 @@ def _readiness(role, config, token):
 
 
 def exercise(root, role):
+    from native_windows.gateway_secrets import _check_acl, _sid
+    from native_windows.quarantine import security
+
     root = Path(root)
     if os.name != "nt" or os.getenv("GITHUB_ACTIONS") != "true" or read_state(root)["channel"] != "synthetic":
         raise RuntimeError("Disposable synthetic Windows CI only")
@@ -111,6 +114,7 @@ def exercise(root, role):
     targets = ("host", "nginx") if role == "publisher" else ("host", "backend", "nginx")
     for target in targets:
         _await(role, 4)
+        _check_acl(security(_token_file(root, role)), _sid(role))
         retired = _token(root, role) if role != "publisher" else None
         if retired:
             assert _readiness(role, config, retired) == 200

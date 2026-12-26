@@ -66,7 +66,14 @@ class RecoveryWizardTests(TestCase):
             **self.metadata,
             "evidence": {"table": {"rows": 1, "sha256": "synthetic"}, "__sequences__": []},
         }
-        self.summary = {"token": "test-token", "sha256": "test-hash"}
+        self.summary = {
+            "token": "test-token",
+            "sha256": "test-hash",
+            "instance": self.old["instance"],
+            "version": self.old["version"],
+            "source_package_sha256": self.old["package_sha256"],
+            "package_sha256": "target-manifest-hash",
+        }
         self.request = {
             "confirmed": True,
             "source_offline": True,

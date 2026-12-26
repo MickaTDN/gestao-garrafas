@@ -22,12 +22,12 @@ CONFIG = {
 VALUE = "GVAGatewayConsent"
 
 
-def _registry(role, *, write=False):
+def _registry(role, *, write=False, access=0):
     import winreg
 
     return winreg.OpenKey(
         winreg.HKEY_LOCAL_MACHINE, rf"SYSTEM\CurrentControlSet\Services\{SERVICES[role]}",
-        access=winreg.KEY_QUERY_VALUE | (winreg.KEY_SET_VALUE if write else 0),
+        access=access or (winreg.KEY_QUERY_VALUE | (winreg.KEY_SET_VALUE if write else 0)),
     )
 
 
@@ -213,6 +213,7 @@ foreach ($p in Get-CimInstance Win32_Process | Where-Object Name -In $images) {
 
 def admit_start(root, role, config):
     _job(role, required=True)
+    auth_registry_readonly(role)
     consent, mode = _consent(role)
     if (
         mode not in (2, 3) or not isinstance(consent, str)
@@ -221,6 +222,16 @@ def admit_start(root, role, config):
         raise UnsafeOperation("O gateway exige aprovação da informática registada no SCM.")
     quiet_ports(config)
     return consent
+
+
+def auth_registry_readonly(role):
+    """Prove that the effective virtual account cannot write its SCM consent."""
+    for access in (0x0002, 0x40000, 0x80000):  # KEY_SET_VALUE, WRITE_DAC, WRITE_OWNER
+        try:
+            with _registry(role, access=access):
+                raise UnsafeOperation("A conta do gateway pode alterar a sua autorização no SCM.")
+        except PermissionError:
+            continue
 
 
 def control(root, role, request, validate):
