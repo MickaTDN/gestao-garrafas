@@ -2,7 +2,6 @@
 
 import json
 import re
-import secrets
 import shutil
 import subprocess
 import time
@@ -15,13 +14,15 @@ from .package import UnsafeOperation, refuse_reparse
 from .receiver_policy import origin
 from .runtime import environment, manage, read_state
 from .state import exclusive, write_json
-from .windows import SERVICES, administrator, configure, exists, native, protect, stop
+from .windows import SERVICES, administrator, configure, exists, native, protect
 
 TLS_FILES = ("server-chain.crt", "server.key", "device-ca.crt", "device-ca.crl")
 
 
 def approved(root):
-    return (Path(root) / "runtime/receiver/approved").is_file()
+    from .gateway_lifecycle import approved as scm_approved
+
+    return scm_approved(root, "receiver")
 
 
 def prepare_account(root):
@@ -37,7 +38,6 @@ def prepare_account(root):
         (root / "secrets", "RX"),
         (root / "signing", "RX"),
         (root / "installation.json", "R"),
-        (root / "secrets/app.json", "R"),
         (root / "signing/signing.pem", "R"),
         (root / "signing/pending-reception.pem", "R"),
     ]:
@@ -46,7 +46,7 @@ def prepare_account(root):
         )
 
 
-def render(root, release, config):
+def validate_config(root, release, config):
     from .publisher import validate_network
 
     validate_network(release, root, config)
@@ -61,7 +61,6 @@ def render(root, release, config):
             p in (state["db_port"], state["http_port"], urlsplit(stock).port or 443) for p in ports
         )
         or receiver == stock
-        or not re.fullmatch(r"[a-f0-9]{64}", config["proxy_token"])
     ):
         raise UnsafeOperation("Portas/origens de receção inválidas ou sobrepostas.")
     devices = config["devices"]
@@ -70,6 +69,12 @@ def render(root, release, config):
     for fingerprint, device in devices.items():
         if not re.fullmatch(r"[a-f0-9]{64}", fingerprint) or str(uuid.UUID(device)) != device:
             raise UnsafeOperation("Associação certificado/dispositivo inválida.")
+
+
+def render(root, release, config):
+    validate_config(root, release, config)
+    if not re.fullmatch(r"[a-f0-9]{64}", config.get("proxy_token", "")):
+        raise UnsafeOperation("Segredo do proxy inválido.")
     runtime, tls = Path(root) / "runtime/receiver", Path(root) / "secrets/sheet-receiver"
 
     def q(path):
@@ -137,10 +142,10 @@ def setup(root, request):
         config = json.loads(source.read_text())
         if config.get("it_approved") is not True:
             raise UnsafeOperation("Exige aprovação explícita da informática.")
-        config.update(proxy_token=secrets.token_hex(32), enabled=False)
+        config["enabled"] = False
         config["origin"] = f"https://{config['hostname']}:{config['port']}"
         release = Path(read_state(root)["release"])
-        render(root, release, config)
+        validate_config(root, release, config)
         from .gateway_network import validate_gateway_ports
 
         validate_gateway_ports(root, config, sibling="management-wifi")
@@ -148,16 +153,21 @@ def setup(root, request):
             refuse_reparse(source.parent / name)
             if not (source.parent / name).is_file():
                 raise UnsafeOperation("Certificados/CRL em falta.")
+        from .gateway_lifecycle import assert_reconciled
+
+        assert_reconciled(root, ("receiver",))
         configure(root, release, create=not exists(SERVICES["receiver"]), only="receiver")
         prepare_account(root)
         target.mkdir()
         protect(target, [("receiver", "R"), ("backup", "R")])
         for name in TLS_FILES:
             shutil.copyfile(source.parent / name, target / name)
+        config.pop("proxy_token", None)
         write_json(target / "config.json", config)
         runtime = root / "runtime/receiver"
         runtime.mkdir(exist_ok=True)
         protect(runtime, [("receiver", "M")])
+        native(["icacls.exe", runtime, "/setowner", "*S-1-5-32-544"])
         for kind in ("client_body", "proxy", "fastcgi", "scgi", "uwsgi", "tmp"):
             (runtime / kind).mkdir(exist_ok=True)
         manage(
@@ -173,126 +183,104 @@ def setup(root, request):
 
 
 def control(root, request):
-    administrator()
-    root = Path(root)
-    with exclusive(root):
-        marker = root / "runtime/receiver/approved"
-        marker.unlink(missing_ok=True)
-        stop(SERVICES["receiver"])
-        native(["sc.exe", "config", SERVICES["receiver"], "start=", "disabled"])
-        if request.get("enable") is not True:
-            return
-        if request.get("it_network_ready") is not True or (root / "maintenance.json").exists():
-            raise UnsafeOperation(
-                "Confirme DNS, certificados individuais, CRL e firewall restrita aprovados."
-            )
-        marker.write_text("approved")
-        try:
-            native(["sc.exe", "config", SERVICES["receiver"], "start=", "delayed-auto"])
-            native(["sc.exe", "start", SERVICES["receiver"]])
-            from .windows import service_state
+    from .gateway_lifecycle import control as scm_control
 
-            for _ in range(120):
-                status = service_state(SERVICES["receiver"])
-                if status == 4:
-                    break
-                if status == 1:
-                    raise UnsafeOperation("O serviço de receção terminou durante o arranque.")
-                time.sleep(0.5)
-            else:
-                raise UnsafeOperation("A receção não ficou disponível.")
-        except Exception:
-            marker.unlink(missing_ok=True)
-            native(["sc.exe", "config", SERVICES["receiver"], "start=", "disabled"])
-            raise
+    root = Path(root)
+    scm_control(root, "receiver", request, lambda config: validate_config(root, Path(read_state(root)["release"]), config))
 
 
 def start(root, stop_file):
+    from .gateway_lifecycle import admit_start, backend_authorized, wait_frontend
+    from .gateway_secrets import runtime_config
+
     root = Path(root)
     if not approved(root):
         raise UnsafeOperation("Receção Wi-Fi desativada; exige aprovação no destino.")
     release = Path(read_state(root)["release"])
     config = json.loads((root / "secrets/sheet-receiver/config.json").read_text())
+    consent = admit_start(root, "receiver", config)
     runtime = root / "runtime/receiver"
 
     def phase(value):
         write_json(runtime / "startup.json", {"phase": value})
 
     phase("render")
-    path = runtime / "nginx.conf"
-    path.write_text(render(root, release, config))
-    args = [str(release / "nginx/nginx.exe"), "-p", str(runtime) + "/", "-c", str(path)]
-    phase("nginx_validation")
-    subprocess.run(
-        [*args, "-t"], check=True, timeout=20, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-    )
-    env = environment(root)
-    env.update(
-        DJANGO_SETTINGS_MODULE="config.native_sheet_receiver",
-        TMP=str(runtime / "tmp"),
-        TEMP=str(runtime / "tmp"),
-    )
-    processes = []
-    try:
-        phase("backend_start")
-        backend = subprocess.Popen(
-            [str(release / "python/python.exe"), "-B", "-m", "native_windows.receiver_backend"],
-            env=env,
-            cwd=release / "app",
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+    with runtime_config(runtime, "receiver", config, lambda value: render(root, release, value)) as (config, path):
+        args = [str(release / "nginx/nginx.exe"), "-p", str(runtime) + "/", "-c", str(path)]
+        phase("nginx_validation")
+        subprocess.run(
+            [*args, "-t"], check=True, timeout=20, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
-        processes.append(backend)
-        import urllib.request
-
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        phase("backend_readiness")
-        for _ in range(60):
-            if backend.poll() is not None:
-                raise UnsafeOperation("Backend de receção terminou.")
-            if owns_listener(config["backend_port"], backend.pid):
-                try:
-                    req = urllib.request.Request(
-                        f"http://127.0.0.1:{config['backend_port']}/_sheet_receiver_ready",
-                        headers={
-                            "Host": config["origin"].removeprefix("https://"),
-                            "X-Forwarded-Proto": "https",
-                            "X-GVA-Proxy": config["proxy_token"],
-                        },
-                    )
-                    with opener.open(req, timeout=1) as response:
-                        if response.status == 200:
-                            break
-                except OSError:
-                    pass
-            time.sleep(0.5)
-        else:
-            raise UnsafeOperation("Backend de receção indisponível.")
-        if backend.poll() is not None or not owns_listener(config["backend_port"], backend.pid):
-            raise UnsafeOperation("Listener não pertence ao backend autorizado.")
-        phase("proxy_start")
-        proxy = subprocess.Popen(
-            [*args, "-g", "daemon off;"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        env = environment(root)
+        env.update(
+            DJANGO_SETTINGS_MODULE="config.native_sheet_receiver",
+            GVA_GATEWAY_TOKEN=config["proxy_token"],
+            GVA_GATEWAY_CONSENT=consent,
+            TMP=str(runtime / "tmp"),
+            TEMP=str(runtime / "tmp"),
         )
-        processes.append(proxy)
-        phase("running")
-        Path(str(stop_file) + ".ready").write_text("ready")
-        while not Path(stop_file).exists():
-            if any(p.poll() is not None for p in processes):
-                raise UnsafeOperation("A receção Wi-Fi parou.")
-            time.sleep(0.5)
-    finally:
+        processes = []
         try:
-            if len(processes) == 2 and processes[1].poll() is None:
-                subprocess.run(
-                    [*args, "-s", "quit"],
-                    timeout=15,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                processes[1].wait(timeout=45)
+            phase("backend_start")
+            backend = subprocess.Popen(
+                [str(release / "python/python.exe"), "-B", "-m", "native_windows.receiver_backend"],
+                env=env,
+                cwd=release / "app",
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            processes.append(backend)
+            import urllib.request
+
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            phase("backend_readiness")
+            for _ in range(60):
+                if backend.poll() is not None:
+                    raise UnsafeOperation("Backend de receção terminou.")
+                if owns_listener(config["backend_port"], backend.pid):
+                    try:
+                        req = urllib.request.Request(
+                            f"http://127.0.0.1:{config['backend_port']}/_sheet_receiver_ready",
+                            headers={
+                                "Host": config["origin"].removeprefix("https://"),
+                                "X-Forwarded-Proto": "https",
+                                "X-GVA-Proxy": config["proxy_token"],
+                            },
+                        )
+                        with opener.open(req, timeout=1) as response:
+                            if response.status == 200:
+                                break
+                    except OSError:
+                        pass
+                time.sleep(0.5)
+            else:
+                raise UnsafeOperation("Backend de receção indisponível.")
+            if backend.poll() is not None or not owns_listener(config["backend_port"], backend.pid):
+                raise UnsafeOperation("Listener não pertence ao backend autorizado.")
+            phase("proxy_start")
+            proxy = subprocess.Popen(
+                [*args, "-g", "daemon off;"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+            processes.append(proxy)
+            wait_frontend("receiver", config["port"], proxy)
+            phase("running")
+            Path(str(stop_file) + ".ready").write_text("ready")
+            while not Path(stop_file).exists():
+                if not backend_authorized("receiver", consent) or any(p.poll() is not None for p in processes):
+                    raise UnsafeOperation("A receção Wi-Fi parou.")
+                time.sleep(0.5)
         finally:
-            for process in processes:
-                if process.poll() is None:
-                    process.terminate()
-                    process.wait(timeout=10)
+            try:
+                if len(processes) == 2 and processes[1].poll() is None:
+                    subprocess.run(
+                        [*args, "-s", "quit"],
+                        timeout=15,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    processes[1].wait(timeout=45)
+            finally:
+                for process in processes:
+                    if process.poll() is None:
+                        process.terminate()
+                        process.wait(timeout=10)

@@ -30,6 +30,37 @@ class WorkflowSecurityTests(unittest.TestCase):
             with self.subTest(workflow=path.name):
                 self.assertEqual(validate(load_workflow(path.read_text()), self.approved), [])
 
+    def test_security_audits_each_locked_python_scope_and_failures_are_not_ignored(self):
+        workflow = load_workflow((ROOT / ".github/workflows/security.yml").read_text())
+        steps = workflow["jobs"]["workflow-and-dependency-security"]["steps"]
+        body = next(step["run"] for step in steps if "audit_scope()" in step.get("run", ""))
+        for command in (
+            "audit_scope runtime --no-dev || failed=1",
+            "audit_scope development-tests --only-group dev || failed=1",
+            "audit_scope security-tools --only-group security || failed=1",
+            '--require-hashes',
+            'exit "$failed"',
+        ):
+            self.assertIn(command, body)
+        self.assertNotIn("--ignore-vuln", body)
+
+    def test_packaging_nuget_restore_fails_closed_on_advisories_or_missing_data(self):
+        import xml.etree.ElementTree as ET
+
+        project = ET.parse(ROOT / "deploy/native/Host/Host.csproj")
+        self.assertEqual(project.findtext("./PropertyGroup/RestoreConfigFile"), "$(MSBuildProjectDirectory)/NuGet.Config")
+        self.assertEqual(project.findtext("./PropertyGroup/NuGetAudit"), "true")
+        self.assertEqual(project.findtext("./PropertyGroup/NuGetAuditMode"), "all")
+        self.assertEqual(project.findtext("./PropertyGroup/NuGetAuditLevel"), "low")
+        warning_codes = project.findtext("./PropertyGroup/WarningsAsErrors").split(";")
+        self.assertTrue({f"NU190{n}" for n in range(6)} <= set(warning_codes))
+        self.assertIsNone(project.find(".//NuGetAuditSuppress"))
+        config = ET.parse(ROOT / "deploy/native/Host/NuGet.Config")
+        self.assertIsNotNone(config.find("./packageSources/clear"))
+        self.assertEqual(config.find("./packageSources/add").get("value"), "https://api.nuget.org/v3/index.json")
+        self.assertIsNotNone(config.find("./auditSources/clear"))
+        self.assertEqual(config.find("./auditSources/add").get("value"), "https://api.nuget.org/v3/index.json")
+
     def test_homologation_upload_requires_authorized_event_ref_and_paths(self):
         workflow = load_workflow((ROOT / ".github/workflows/windows-native.yml").read_text())
         for mutation in ("event", "ref", "path"):

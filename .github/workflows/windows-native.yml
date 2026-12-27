@@ -75,6 +75,19 @@ jobs:
             if ($compilerExit -ne 0) { Write-Host ('::error::NSIS: '+($compilerOutput -join ' ')); throw 'Installer build failed' }
           }
           Get-ChildItem "$root\artifacts\*.exe" | ForEach-Object { (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()+'  '+$_.Name } | Set-Content -Encoding ascii "$root\artifacts\SHA256SUMS.txt"
+      - name: Build signed PR 48 migration fixture (never uploaded)
+        shell: pwsh
+        run: |
+          $legacy = "$env:RUNNER_TEMP\gva-pr48"
+          $root = "$env:RUNNER_TEMP\gva-native"
+          git fetch --no-tags --depth=1 origin 0948f78b3c352d9d6ec2865a3a7d2f4ea6289afd
+          if ($LASTEXITCODE -ne 0) { throw 'PR 48 fixture source unavailable' }
+          git worktree add --detach "$legacy" 0948f78b3c352d9d6ec2865a3a7d2f4ea6289afd
+          if ($LASTEXITCODE -ne 0) { throw 'PR 48 fixture checkout failed' }
+          uv run python "$legacy\scripts\native\build_package.py" --version 1.0.0 --minimum-version 1.0.0 --policy "$root\policy.json" --key "$root\signing.pem" --inputs "$root\inputs.json" --output "$root\legacy-package-1.0.0"
+      - name: Native operational credential migration and interrupted rotation (PR 48 fixture)
+        shell: pwsh
+        run: uv run python -m tests.native_windows.credentials_probe "$env:RUNNER_TEMP\gva-native"
       - name: Verified quarantine with real NTFS, SCM and independent DDN fixture
         shell: pwsh
         run: uv run python -m tests.native_windows.quarantine_probe "$env:RUNNER_TEMP\gva-native"
@@ -83,17 +96,19 @@ jobs:
         run: uv run python tests/native_windows/windows_smoke.py "$env:RUNNER_TEMP\gva-native"
       - name: Record synthetic provenance after the Windows suite succeeds
         if: >-
-          success() && github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/windows-homologacao-final' || github.ref == 'refs/heads/windows10-synthetic' || github.ref == 'refs/heads/synthetic-quarantine') && github.repository == 'MickaTDN/gestao-garrafas'
+          success() && github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/windows-homologacao-final' || github.ref == 'refs/heads/windows10-synthetic' || github.ref == 'refs/heads/synthetic-quarantine' || github.ref == 'refs/heads/windows-operational-secrets') && github.repository == 'MickaTDN/gestao-garrafas'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $root = Join-Path $env:RUNNER_TEMP 'gva-native'
           $artifacts = Join-Path $root 'artifacts'
           $installers = [ordered]@{}
+          $manifests = [ordered]@{}
           $lines = foreach ($version in @('1.0.0', '1.1.0')) {
             $name = "GVA-synthetic-$version-win-x64.exe"
             $hash = (Get-FileHash (Join-Path $artifacts $name) -Algorithm SHA256).Hash.ToLowerInvariant()
             $installers[$name] = $hash
+            $manifests[$version] = (Get-FileHash (Join-Path $root "package-$version/package.json") -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $name"
           }
           if (Compare-Object @($lines) @(Get-Content (Join-Path $artifacts 'SHA256SUMS.txt'))) { throw 'Installer pair changed after validation' }
@@ -107,11 +122,11 @@ jobs:
             authority_policy_sha256 = (Get-FileHash (Join-Path $root 'policy.json') -Algorithm SHA256).Hash.ToLowerInvariant()
             hosted_windows_validation = 'passed'; manual_windows11_homologation = 'pending'
             manual_windows10_22h2_homologation = 'pending'
-            installers = $installers
+            installers = $installers; package_manifest_sha256 = $manifests
           } | ConvertTo-Json -Depth 4 | Set-Content -Encoding ascii (Join-Path $artifacts 'PROVENANCE.json')
       - name: Retain the verified synthetic pair for physical homologation
         if: >-
-          success() && github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/windows-homologacao-final' || github.ref == 'refs/heads/windows10-synthetic' || github.ref == 'refs/heads/synthetic-quarantine') && github.repository == 'MickaTDN/gestao-garrafas'
+          success() && github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/windows-homologacao-final' || github.ref == 'refs/heads/windows10-synthetic' || github.ref == 'refs/heads/synthetic-quarantine' || github.ref == 'refs/heads/windows-operational-secrets') && github.repository == 'MickaTDN/gestao-garrafas'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: UNAPPROVED-SYNTHETIC-UNSIGNED-${{ github.run_id }}-${{ github.run_attempt }}

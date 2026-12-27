@@ -3,11 +3,11 @@
 import json
 import os
 import shutil
-import tempfile
 import uuid
 from pathlib import Path
 
 from .crypto_backup import decrypt
+from .encrypted_spool import EncryptedSpool
 from .maintenance import backup, restore_check
 from .package import UnsafeOperation, digest, refuse_reparse
 from .portable import envelope, matching_key, material, unlock
@@ -66,8 +66,7 @@ def export_backup(root, request):
         # Establish key correspondence even for an existing envelope, BEFORE a dump.
         matching_key(pem, phrase, public)
         encrypted = backup(root, recovery_envelope=recovery, prune=False)
-        with tempfile.TemporaryDirectory(dir=root / "backups", prefix=".verify-") as temp:
-            plain = Path(temp) / "verified.tar"
+        with EncryptedSpool(root / "backups") as plain:
             decrypt(encrypted, plain, pem, phrase)
             restore_check(root, plain)
         receipt_path = encrypted.with_suffix(".sha256.json")

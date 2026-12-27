@@ -1,19 +1,33 @@
 """Recovery ONLY into a new installation, using the matching code package."""
 
 import json
+import shutil
 import tempfile
+import uuid
 from pathlib import Path
 
+from . import credentials
 from .crypto_backup import decrypt
+from .encrypted_spool import EncryptedSpool
 from .install import create_cluster, prepare_acl
-from .maintenance import evidence, extract_verified, grants, matching_evidence, pg_tool
+from .maintenance import (
+    backup_member,
+    evidence,
+    grants,
+    matching_evidence,
+    open_archive,
+    pg_tool,
+    restore_material,
+    verify_archive,
+)
 from .package import UnsafeOperation, digest, refuse_reparse
+from .recovery_cutover import ISOLATED, control_path, record_isolated
 from .runtime import read_state
-from .state import write_json
+from .state import exclusive, write_json
 from .windows import administrator, configure, protect
 
 
-def recover(root, release, manifest, request):
+def recover(root, release, manifest, request, trust_path):
     administrator()
     root = Path(root)
     refuse_reparse(root)
@@ -22,15 +36,39 @@ def recover(root, release, manifest, request):
         raise UnsafeOperation(
             "A recuperação exige uma pasta NOVA; nenhum dado existente foi substituído."
         )
+    from .quarantine import check_acl
+
+    control = control_path(root)
+    refuse_reparse(control)
+    control.mkdir(exist_ok=True)
+    protect(control)
+    check_acl(control, private=True)
+    with exclusive(control):
+        return _recover(root, release, manifest, request, trust_path, control)
+
+
+def _recover(root, release, manifest, request, trust_path, control):
+    from .gateway_lifecycle import assert_reconciled
+    from .recovery_wizard import check_other_archives
+
+    if (root.exists() and any(root.iterdir())) or (control / "pending.json").exists():
+        raise UnsafeOperation("É necessária uma pasta nova. Preserve o restauro interrompido.")
+    check_other_archives(root)
+    assert_reconciled(root)
     root.mkdir(parents=True, exist_ok=True)
     protect(root)
-    write_json(root / "maintenance.json", {"phase": "recovery-started"})
-    with tempfile.TemporaryDirectory(dir=root, prefix=".restore-") as temp:
-        plain = Path(temp) / "archive.tar"
+    operation = uuid.uuid4().hex
+    write_json(root / "maintenance.json", {"phase": "recovery-started", "operation": operation}, durable=True)
+    with tempfile.TemporaryDirectory(dir=control) as temporary, EncryptedSpool(root) as plain:
+        archive = Path(request["archive"])
+        refuse_reparse(archive)
+        frozen = Path(temporary) / "input.gvabackup"
+        shutil.copyfile(archive, frozen)
+        backup_sha256 = digest(frozen)
         pem = Path(request["recovery_key"]).read_bytes()
         phrase = request["recovery_password"]
         metadata = decrypt(
-            request["archive"],
+            frozen,
             plain,
             pem,
             phrase,
@@ -43,35 +81,25 @@ def recover(root, release, manifest, request):
             raise UnsafeOperation(
                 "Recupere primeiro com a versão exata do backup; atualize apenas depois da validação."
             )
-        data = Path(temp) / "extracted"
-        saved = extract_verified(plain, data)
-        if metadata["instance"] != saved["instance"]:
-            raise UnsafeOperation("Identidade do backup inconsistente.")
-        state = json.loads((data / "installation.json").read_text())
-        if (
-            state["database"] not in ("gva_native", "gva_native_synthetic")
-            or state["postgres_major"] != 17
-        ):
-            raise UnsafeOperation("Base de recuperação inválida.")
+        saved = verify_archive(plain)
+        from .recovery_wizard import validate_snapshot
+
+        with open_archive(plain) as data:
+            state = validate_snapshot(data, metadata, saved, manifest)
+            from .backup_origin import verify_recovery
+
+            origin = verify_recovery(saved, metadata, request)
+            django_key = credentials.portable_key(data, pem, phrase)
         from .windows import SERVICES, exists, free_port
 
         if any(exists(name) for name in SERVICES.values()):
             raise UnsafeOperation("A recuperação exige máquina/VM isolada sem estes serviços.")
         free_port(state["db_port"])
         free_port(state["http_port"])
-        import shutil
-
-        for name in ("secrets", "signing", "tls"):
-            if (data / name).exists():
-                shutil.copytree(data / name, root / name, ignore=shutil.ignore_patterns("backup-vault.dpapi"))
-        for name in (
-            "recovery-public.pem",
-            "package-policy.json",
-            "backup-policy.json",
-            "publisher.json",
-        ):
-            if (data / name).exists():
-                shutil.copyfile(data / name, root / name)
+        with open_archive(plain) as data:
+            restore_material(data, root)
+        (root / "secrets").mkdir(exist_ok=True)
+        (root / "package-policy.json").write_bytes(Path(trust_path).read_bytes())
         publisher = root / "publisher.json"
         if publisher.is_file():
             config = json.loads(publisher.read_text())
@@ -80,79 +108,149 @@ def recover(root, release, manifest, request):
         state["program_dir"] = str(Path(release).parents[2])
         state["uninstalled"] = False
         write_json(root / "installation.json", state)
-        configure(root, release, create=True)
-        prepare_acl(root)
-        create_cluster(root)
-        with (data / "database.dump").open("rb") as dump:
-            pg_tool(root, "pg_restore", state["database"], stdin=dump)
-        from .maintenance import connection
-
-        with connection(root) as conn:
-            if not matching_evidence(evidence(conn), saved["evidence"]):
-                raise UnsafeOperation("O restauro difere do original; arranque continua bloqueado.")
-        grants(root)
-        from .backup_vault import bind_recovered
-
+        assert_reconciled(root)
         try:
-            bind_recovered(root, state["instance"], pem, phrase)
-        except Exception as error:
-            raise UnsafeOperation(
-                "Restauro conservado. Não foi possível configurar o cofre local; mantenha os serviços parados e guarde a credencial original."
-            ) from error
-        write_json(
-            root / "recovery-verified.json",
-            {
-                "instance": state["instance"],
-                "version": state["version"],
-                "status": "verified-awaiting-IT-cutover",
-            },
-        )
-    # Keep services disabled and journal present. Restored source may have a stale
-    # Android sequence/history: no automatic publication, cutover or duplicate origin.
+            configure(root, release, create=True)
+            prepare_acl(root)
+            credentials.initialize(root, django_key)
+            create_cluster(root)
+            with open_archive(plain) as data, backup_member(data, "database.dump") as dump:
+                pg_tool(root, "pg_restore", state["database"], stdin=dump)
+            from .maintenance import connection
+
+            with connection(root) as conn:
+                actual = evidence(conn)
+                if not matching_evidence(actual, saved["evidence"]):
+                    raise UnsafeOperation("O restauro difere do original; arranque continua bloqueado.")
+            grants(root)
+            from .backup_vault import bind_recovered
+
+            try:
+                bind_recovered(root, state["instance"], pem, phrase)
+            except Exception as error:
+                raise UnsafeOperation(
+                    "Restauro conservado. Não foi possível configurar o cofre local; mantenha os serviços parados e guarde a credencial original."
+                ) from error
+            record_isolated(
+                root, control, operation, source=saved, origin=origin,
+                backup_sha256=backup_sha256, expected=saved["evidence"], actual=actual,
+            )
+        except Exception:
+            from .windows import disable_all, stop_all
+
+            disable_all()
+            stop_all()
+            raise
+    # Keep the maintenance gate with only the local database available for
+    # reconciliation. The restored Android sequence or history may be stale.
+    return {"status": ISOLATED, "producer": origin, "operation": operation}
 
 
 def approve_recovery(root, request):
-    """Explicit IT cutover, not an automatic rollback or sequence rewrite."""
-    from .install import health_http, wait_database
-    from .runtime import manage
-    from .state import exclusive
-    from .windows import SERVICES, activate, disable_all, enable_autostart, native, stop_all
+    """Authorize the exact reconciled result and then release the service gate."""
+    from datetime import datetime, timezone
 
+    from .gateway_lifecycle import assert_reconciled, revoke_all
+    from .install import health_http, wait_database
+    from .maintenance import connection, validate_material
+    from .package import verify
+    from .quarantine import check_acl
+    from .recovery_cutover import (
+        authorize_origin,
+        fingerprint,
+        material_fingerprint,
+        read_record,
+        verified_receipt,
+    )
+    from .runtime import manage
+    from .windows import (
+        SERVICES,
+        activate,
+        assert_service_ownership,
+        disable_all,
+        enable_autostart,
+        native,
+        service_state,
+        stop_all,
+    )
+
+    administrator()
     root = Path(root)
-    with exclusive(root):
+    control = control_path(root)
+    refuse_reparse(root)
+    refuse_reparse(control)
+    check_acl(root)
+    check_acl(control, private=True)
+    with exclusive(control), exclusive(root):
+        permit = root / "activation-permit"
+        refuse_reparse(permit)
         if (
             request.get("confirmed_identity_history") is not True
-            or not (root / "recovery-verified.json").is_file()
-            or not (root / "maintenance.json").is_file()
+            or permit.exists()
         ):
             raise UnsafeOperation(
                 "A aprovação exige um restauro verificado e conferência explícita da informática."
             )
+        journal, receipt = verified_receipt(root, control)
+        authorization = authorize_origin(root, receipt, request)
+        state = read_state(root)
+        package = verify(Path(state["release"]).parent, root / "package-policy.json")
+        if package["version"] != state["version"] or package["channel"] != state["channel"]:
+            raise UnsafeOperation("O pacote de destino diverge do restauro reconciliado.")
+        assert_service_ownership(state["release"])
+        assert_reconciled(root)
+        pending = control / "pending.json"
+        if pending.exists() and read_record(pending, private=True).get("id") != receipt["operation"]:
+            raise UnsafeOperation("Existe outra recuperação pendente. Preserve os diários.")
+        released = False
         try:
+            disable_all()
+            revoke_all()
             native(["sc.exe", "config", SERVICES["postgres"], "start=", "demand"])
-            native(["sc.exe", "start", SERVICES["postgres"]])
+            if service_state(SERVICES["postgres"]) not in (2, 4):
+                native(["sc.exe", "start", SERVICES["postgres"]])
             wait_database(root)
             manage(root, "check", "--fail-level", "WARNING")
             manage(root, "migrate", "--check")
+            validate_material(root)
+            with connection(root) as conn:
+                if (
+                    fingerprint(evidence(conn)) != receipt["reconciliation"]["restored_sha256"]
+                    or material_fingerprint(root) != receipt["signing_sha256"]
+                ):
+                    raise UnsafeOperation("Os dados ou a identidade restaurada mudaram após a reconciliação.")
             stop_all()
-            (root / "activation-permit").write_text(str(read_state(root)["release"]))
+            assert_reconciled(root)
+            pending.unlink(missing_ok=True)
+            write_json(root / "recovery-approved.json", {
+                "operation": receipt["operation"],
+                "receipt_sha256": fingerprint(receipt),
+                "authorization": authorization,
+                "identity_and_history_reviewed": True,
+                "approved_at": datetime.now(timezone.utc).isoformat(),
+            }, durable=True)
+            # The authorization is durable before the gate opens. At no point
+            # does a temporary activation permit bypass a recovery journal.
+            (root / "maintenance.json").unlink()
+            released = True
             activate(root, demand=True)
             health_http(root)
-            (root / "activation-permit").unlink()
             enable_autostart(root)
-            write_json(root / "recovery-approved.json", {"identity_and_history_reviewed": True})
-            (root / "maintenance.json").unlink()
-            (root / "recovery-verified.json").unlink()
         except Exception:
-            disable_all()
-            stop_all()
+            try:
+                if released:
+                    write_json(root / "maintenance.json", journal, durable=True)
+            finally:
+                try:
+                    disable_all()
+                finally:
+                    stop_all()
             raise
-        finally:
-            (root / "activation-permit").unlink(missing_ok=True)
 
 
 def repair_program(root, release, manifest):
     """Replace program files with an exact signed package, without reseeding/migrating."""
+    from .gateway_lifecycle import assert_reconciled
     from .install import health_http
     from .maintenance import UpdateActions
     from .runtime import manage
@@ -179,6 +277,7 @@ def repair_program(root, release, manifest):
         try:
             disable_all()
             stop_all()
+            assert_reconciled(root)
             write_json(root / "installation.json", state)
             configure(root, release, create=bool(state.get("uninstalled")))
             actions.backup_and_restore_check()

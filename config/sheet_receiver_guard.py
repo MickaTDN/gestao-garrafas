@@ -22,6 +22,11 @@ class SheetReceiverGuard:
         config = getattr(settings, "SHEET_RECEIVER", {})
         if config.get("enabled") is not True:
             return HttpResponse(status=404)
+        if "gateway_consent" in config:
+            from native_windows.gateway_lifecycle import backend_authorized
+
+            if not backend_authorized("receiver", config["gateway_consent"]):
+                return HttpResponse("Acesso desativado.", status=503)
         if (
             request.META.get("REMOTE_ADDR") != "127.0.0.1"
             or request.META.get("HTTP_HOST") != config["origin"].removeprefix("https://")
@@ -36,7 +41,7 @@ class SheetReceiverGuard:
         root = config.get("root")
         if root and (
             (Path(root) / "maintenance.json").exists()
-            or not (Path(root) / "runtime/receiver/approved").is_file()
+            or ("gateway_consent" not in config and not (Path(root) / "runtime/receiver/approved").is_file())
         ):
             return HttpResponse("Manutenção ou acesso desativado.", status=503)
         if (

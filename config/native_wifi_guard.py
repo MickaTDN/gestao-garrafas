@@ -12,6 +12,12 @@ class NativeWifiGuard:
         self.get_response = get_response
 
     def __call__(self, request):
+        consent = getattr(settings, "WIFI_GATEWAY_CONSENT", None)
+        if consent is not None:
+            from native_windows.gateway_lifecycle import backend_authorized
+
+            if not backend_authorized("wifi", consent):
+                return HttpResponse("Acesso desativado.", status=503)
         if (
             request.META.get("REMOTE_ADDR") != "127.0.0.1"
             or request.META.get("HTTP_X_FORWARDED_PROTO") != "https"

@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
-from native_windows.management_wifi import approved, render, setup
+from native_windows.management_wifi import render, setup, validate_config
 from native_windows.package import UnsafeOperation
 
 
@@ -29,12 +29,6 @@ class ManagementWifiTests(TestCase):
             "proxy_token": "a" * 64,
         }
 
-    def test_defaults_off_and_runtime_approval_not_inside_backup_secrets(self):
-        self.assertFalse(approved(self.root))
-        (self.root / "runtime/wifi").mkdir(parents=True)
-        (self.root / "runtime/wifi/approved").write_text("approved")
-        self.assertTrue(approved(self.root))
-
     def test_render_separates_stock_and_never_retries_mutating_requests(self):
         text = render(self.root, self.root, self.config)
         self.assertIn("proxy_next_upstream off", text)
@@ -44,6 +38,12 @@ class ManagementWifiTests(TestCase):
         self.assertNotIn("55432", text)
         self.assertIn('proxy_set_header X-Forwarded-For ""', text)
         self.assertNotIn("/srv/vertente", text)
+
+    def test_approval_validates_public_settings_before_a_token_exists(self):
+        self.config.pop("proxy_token")
+        validate_config(self.root, self.root, self.config)
+        with self.assertRaises(UnsafeOperation):
+            render(self.root, self.root, self.config)
 
     def test_backend_port_collision_and_injection_refused(self):
         for changes in (

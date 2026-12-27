@@ -152,7 +152,7 @@ def probe(root, program, directory):
             )
             assert digest(key) == key_hash
             descriptors = json.loads((control / "inventory.json").read_text())
-            role_file = "secrets/owner.json"
+            role_file = "secrets/owner.dpapi"
             original_acl = descriptors["data"][role_file]["acl"]
             for tree in ("data-copy", "data-original"):
                 sealed_acl = q.security(control / tree / role_file)

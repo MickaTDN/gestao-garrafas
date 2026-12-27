@@ -11,7 +11,7 @@ from pathlib import Path
 from .package import UnsafeOperation
 from .runtime import read_state
 from .state import write_json
-from .windows import SERVICES, configure, native
+from .windows import SERVICES, configure
 
 TLS_FILES = ("server-chain.crt", "server.key", "device-ca.crt", "device-ca.crl")
 
@@ -41,8 +41,10 @@ def validate_network(release, root, config):
         raise UnsafeOperation(
             "A lista autorizada deve conter apenas redes/dispositivos RFC1918 explícitos."
         )
+    from .windows import DDN_PORTS
+
     port = config.get("port", 8444)
-    if type(port) is not int or not 1024 <= port <= 65535:
+    if type(port) is not int or not 1024 <= port <= 65535 or port in DDN_PORTS:
         raise UnsafeOperation("Porta HTTPS inválida.")
     paths = [Path(root), Path(release)]
     if any(any(char in str(path) for char in ('"', "$", "\n", "\r", ";")) for path in paths):
@@ -98,6 +100,9 @@ def configure_publisher(root, config_file):
     root = Path(root)
     release = Path(read_state(root)["release"])
     text = render(release, root, config)
+    from .gateway_lifecycle import assert_reconciled
+
+    assert_reconciled(root, ("publisher",))
     if (root / "publisher.json").exists():
         raise UnsafeOperation(
             "O publicador já existe; pare-o e reveja a rotação com a informática."
@@ -110,17 +115,14 @@ def configure_publisher(root, config_file):
         shutil.copyfile(config_file.parent / name, root / "tls" / name)
     for name in ("client", "proxy", "fastcgi", "scgi", "uwsgi"):
         (root / "runtime/publisher" / name).mkdir(exist_ok=True)
-    (root / "runtime/publisher/nginx.conf").write_text(text)
-    native(
-        [
-            release / "nginx/nginx.exe",
-            "-t",
-            "-p",
-            str(root / "runtime/publisher") + "/",
-            "-c",
-            root / "runtime/publisher/nginx.conf",
-        ]
-    )
+    from .gateway_secrets import runtime_config
+
+    runtime = root / "runtime/publisher"
+    with runtime_config(runtime, "publisher", config, lambda _: text, token=False, administrative=True) as (_, path):
+        subprocess.run(
+            [str(release / "nginx/nginx.exe"), "-t", "-p", str(runtime) + "/", "-c", str(path)],
+            check=True, timeout=20, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
     config["enabled"] = False
     write_json(root / "publisher.json", config)
     from .windows import exists
@@ -130,46 +132,37 @@ def configure_publisher(root, config_file):
 
 
 def start(root, stop_file):
+    from .gateway_lifecycle import admit_start, backend_authorized, wait_frontend
+    from .gateway_secrets import runtime_config
+
     root = Path(root)
     release = Path(read_state(root)["release"])
     config = json.loads((root / "publisher.json").read_text())
+    consent = admit_start(root, "publisher", config)
     runtime = root / "runtime/publisher"
-    # Re-render public paths after updates, while TLS identity stays outside the program.
-    (runtime / "nginx.conf").write_text(render(release, root, config))
-    args = [
-        str(release / "nginx/nginx.exe"),
-        "-p",
-        str(runtime) + "/",
-        "-c",
-        str(runtime / "nginx.conf"),
-    ]
-    subprocess.run([*args, "-t"], check=True, timeout=20)
-    process = subprocess.Popen([*args, "-g", "daemon off;"])
-    Path(str(stop_file) + ".ready").write_text("ready")
-    try:
-        while not Path(stop_file).exists():
-            if process.poll() is not None:
-                raise UnsafeOperation("O publicador HTTPS parou.")
-            time.sleep(0.5)
-    finally:
-        subprocess.run([*args, "-s", "quit"], check=True, timeout=15)
-        process.wait(timeout=60)
+    with runtime_config(runtime, "publisher", config, lambda value: render(release, root, value), token=False) as (_, path):
+        args = [str(release / "nginx/nginx.exe"), "-p", str(runtime) + "/", "-c", str(path)]
+        output = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+        subprocess.run([*args, "-t"], check=True, timeout=20, **output)
+        process = subprocess.Popen([*args, "-g", "daemon off;"], **output)
+        try:
+            wait_frontend("publisher", config.get("port", 8444), process)
+            Path(str(stop_file) + ".ready").write_text("ready")
+            while not Path(stop_file).exists():
+                if process.poll() is not None or not backend_authorized("publisher", consent):
+                    raise UnsafeOperation("O publicador HTTPS parou ou a aprovação foi revogada.")
+                time.sleep(0.5)
+        finally:
+            if process.poll() is None:
+                subprocess.run([*args, "-s", "quit"], check=True, timeout=15, **output)
+                process.wait(timeout=45)
 
 
 def enable(root, request):
-    from .state import exclusive
+    from .gateway_lifecycle import control
 
     root = Path(root)
-    if request.get("it_network_ready") is not True:
-        raise UnsafeOperation(
-            "É necessária conferência explícita de certificados, DNS, dispositivos e firewall pela informática."
-        )
-    with exclusive(root):
-        if (root / "maintenance.json").exists():
-            raise UnsafeOperation("Há manutenção por concluir.")
-        config = json.loads((root / "publisher.json").read_text())
-        render(Path(read_state(root)["release"]), root, config)
-        native(["sc.exe", "config", SERVICES["publisher"], "start=", "delayed-auto"])
-        native(["sc.exe", "start", SERVICES["publisher"]])
-        config["enabled"] = True
-        write_json(root / "publisher.json", config)
+    control(
+        root, "publisher", {"enable": True, **request},
+        lambda config: render(Path(read_state(root)["release"]), root, config),
+    )

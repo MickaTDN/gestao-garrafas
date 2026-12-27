@@ -9,10 +9,12 @@ import uuid
 from pathlib import Path
 from unittest.mock import patch
 
+from native_windows.backup_origin import key_fingerprint
 from native_windows.backup_wizard import export_backup
 from native_windows.install import health_http
 from native_windows.maintenance import connection, evidence
 from native_windows.package import UnsafeOperation, digest
+from native_windows.recover import approve_recovery
 from native_windows.recovery_wizard import preview, restore
 from native_windows.runtime import read_state
 
@@ -45,7 +47,13 @@ def run(root, directory, key, phrase):
     assert result["sha256"] == digest(archive)
     with connection(root) as conn:
         before = evidence(conn)
-    request = {"archive": str(archive), "credential": credential}
+    request = {
+        "archive": str(archive), "credential": credential,
+        "origin_anchor": {
+            "instance": state["instance"],
+            "sha256": key_fingerprint((root / "signing/signing.pem").read_bytes()),
+        },
+    }
     original = (root / "installation.json").read_bytes()
     try:
         preview(
@@ -79,6 +87,8 @@ def run(root, directory, key, phrase):
     result = restore(
         root, release, manifest, {**confirmed, "token": view["token"]}, root / "package-policy.json"
     )
+    assert result["status"] == "verified-awaiting-IT-cutover"
+    approve_recovery(root, {"confirmed_identity_history": True})
     health_http(root)
     assert (
         root.parent / result["previous_preserved"] / "cluster/PG_VERSION"
@@ -129,7 +139,8 @@ def fresh_destination(root, directory, request):
         },
         directory / "policy.json",
     )
-    assert result["status"] == "verified-and-running"
+    assert result["status"] == "verified-awaiting-IT-cutover"
+    approve_recovery(root, {"confirmed_identity_history": True})
     health_http(root)
     with connection(root) as conn:
         assert (

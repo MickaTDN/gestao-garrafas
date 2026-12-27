@@ -175,6 +175,9 @@ def main(root, directory):
                 ).fetchone()[0]
                 == 2
             )
+        from tests.native_windows.gateway_job_probe import exercise
+
+        exercise(root, "receiver")
     finally:
         control(root, {"enable": False})
     assert not approved(root)

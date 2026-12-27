@@ -139,6 +139,15 @@ static class Program
                 value.TryGetProperty("failed", out var failed) && failed.ValueKind == JsonValueKind.True;
         }
     }
+    static bool CanResumeCredentials(string manifest)
+    {
+        if (!Installed || !Interrupted) return false;
+        using var document = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(Root, "maintenance.json")));
+        var value = document.RootElement;
+        return value.TryGetProperty("phase", out var phase) && phase.GetString() == "credentials-migrating" &&
+            value.TryGetProperty("target_sha256", out var hash) &&
+            hash.GetString() == Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(manifest))).ToLowerInvariant();
+    }
     static bool Repair(JsonElement package, string path) => Installed &&
         State.GetProperty("version").GetString() == package.GetProperty("version").GetString() &&
         State.GetProperty("package_sha256").GetString() == Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))).ToLowerInvariant();
@@ -206,7 +215,7 @@ static class Program
                 } finally { CryptographicOperations.ZeroMemory(clear); }
             } catch { throw new InstallerError(10); }
         }
-        else if (Interrupted && !initialResume) throw new InstallerError(12);
+        else if (Interrupted && !initialResume && !CanResumeCredentials(manifestPath)) throw new InstallerError(12);
         string? fixedPath = Installed ? ProgramTarget.Installed(State, Channel) : ProgramTarget.Pending(Channel);
         var staging = Path.GetDirectoryName(manifestPath)!;
         File.WriteAllText(Path.Combine(staging, "program-path.txt"), fixedPath ?? ProgramTarget.Default(Channel));
@@ -275,10 +284,19 @@ static class Program
         if (!admin) { Process.Start(new ProcessStartInfo(Environment.ProcessPath!, "--maintenance") { UseShellExecute = true, Verb = "runas" }); return; }
         using var form = new Form { Text = "Manutenção — informática", Width = 620, Height = 650 };
         var layout = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, Padding = new Padding(20) }; form.Controls.Add(layout);
-        layout.Controls.Add(new Label { Text = "Operações autorizadas de manutenção. Crie e recupere cópias cifradas com conferência antes da substituição.", Width = 510, Height = 60 });
-        void Button(string label, Action action) { var b = new Button { Text = label, Width = 450, Height = 45 }; b.Click += async (_, _) => { b.Enabled = false; try { await Task.Run(action); MessageBox.Show("Operação concluída."); } catch (Exception e) { MessageBox.Show(e is UserError ? e.Message : "Falha; preserve os dados e contacte a informática."); } finally { b.Enabled = true; } }; layout.Controls.Add(b); }
+        const string maintenanceIntro = "Operações autorizadas de manutenção. Crie e recupere cópias cifradas com conferência antes da substituição.";
+        var maintenanceStatus = new Label { Text = WizardOperation.RecoveryAwaitingApproval(Root) ? WizardOperation.RecoveryPendingApproval : maintenanceIntro, Width = 510, Height = 60 };
+        layout.Controls.Add(maintenanceStatus);
+        bool approvingRecovery = false;
+        form.FormClosing += (_, e) => { if (approvingRecovery && e.CloseReason == CloseReason.UserClosing) e.Cancel = true; };
+        void RefreshRecoveryStatus() =>
+            maintenanceStatus.Text = WizardOperation.RecoveryAwaitingApproval(Root) ? WizardOperation.RecoveryPendingApproval : maintenanceIntro;
+        void Button(string label, Action action, bool showCompletion = true) { var b = new Button { Text = label, Width = 450, Height = 45 }; b.Click += async (_, _) => { b.Enabled = false; try { await Task.Run(action); if (showCompletion) MessageBox.Show("Operação concluída."); } catch (Exception e) { MessageBox.Show(e is UserError ? e.Message : "Falha; preserve os dados e contacte a informática."); } finally { b.Enabled = true; } }; layout.Controls.Add(b); }
         Button("Criar cópia de segurança", () => form.Invoke(() => RecoveryWizard.Show(Release, false)));
-        Button("Recuperar cópia de segurança", () => form.Invoke(() => RecoveryWizard.Show(Release, true, Directory.GetParent(Release)!.FullName)));
+        Button("Recuperar cópia de segurança", () => form.Invoke(() => {
+            RecoveryWizard.Show(Release, true, Directory.GetParent(Release)!.FullName);
+            RefreshRecoveryStatus();
+        }), showCompletion: false);
         if (Channel == "synthetic") {
             Button("Dados privados da demonstração", () => form.Invoke(() => SyntheticDemoWizard.ShowCredentials(form, Channel, Root)));
             Button("Abrir kit cifrado de demonstração", () => form.Invoke(() => SyntheticDemoWizard.OpenKit(Channel)));
@@ -291,8 +309,25 @@ static class Program
             form.Invoke(() => { if (MessageBox.Show("A informática confirmou DNS, HTTPS confiável, certificados por dispositivo, CRL e firewall restrita? Não criar encaminhamento de portas na Internet.", "Aprovação de rede", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes) Run(Release, "enable-publisher", input: new { it_network_ready = true }); });
         });
         Button("Aprovar recuperação após conferência (informática)", () => {
-            form.Invoke(() => { if (MessageBox.Show("Confirmou a integridade, a sequência Android e TODAS as entradas exportadas após o backup? A origem anterior está isolada e parada? Esta ação autoriza o arranque local da cópia recuperada.", "Conferência obrigatória", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes) Run(Release, "approve-recovery", input: new { confirmed_identity_history = true }); });
-        });
+            var request = (RecoveryApprovalRequest?)form.Invoke(() => {
+                if (!WizardOperation.RecoveryAwaitingApproval(Root)) {
+                    MessageBox.Show(form, "Não há um restauro reconciliado a aguardar aprovação. Se a ativação foi interrompida, preserve os comprovativos e peça à informática que confirme o estado dos serviços.", "Aprovação da recuperação");
+                    return null;
+                }
+                return RecoveryEvidenceDialogs.RequestApproval(form);
+            });
+            if (request == null) return;
+            form.Invoke(() => {
+                approvingRecovery = true;
+                maintenanceStatus.Text = "A verificar a autorização, a reconciliação e os serviços locais…";
+            });
+            try {
+                Run(Release, "approve-recovery", input: request);
+                form.Invoke(() => MessageBox.Show(form, "Aprovação e nova validação concluídas. Os serviços locais da aplicação estão operacionais. O acesso pela rede exige aprovação separada.", "Recuperação aprovada"));
+            } finally {
+                form.Invoke(() => { approvingRecovery = false; RefreshRecoveryStatus(); });
+            }
+        }, showCompletion: false);
         Button("Preparar receção de folhas Wi-Fi (informática)", () => form.Invoke(() => {
             using var d = new OpenFileDialog { Filter = "Configuração aprovada|*.json" };
             if (d.ShowDialog() == DialogResult.OK) Run(Release, "configure-sheet-receiver", input: new { configuration = d.FileName });
@@ -355,8 +390,13 @@ static class Program
             return Run(source, action, bundle, input);
         }
         if (CanResumeInitial) return ResumeInitial(release, package);
+        if (CanResumeCredentials(Path.Combine(package, "package.json"))) {
+            if (MessageBox.Show("Retomar a proteção das credenciais com o mesmo pacote? Os serviços ficam bloqueados até concluir.", "Retomar atualização", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return 1;
+            return AutomaticUpdate(release, package);
+        }
         if (Interrupted) {
-            MessageBox.Show("Há manutenção interrompida. A recuperação preserva a instalação e exige uma cópia autenticada anterior à atualização.", "Recuperação assistida", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            if (!WizardOperation.RecoveryAwaitingApproval(Root))
+                MessageBox.Show("Há manutenção interrompida. A recuperação preserva a instalação e exige uma cópia autenticada anterior à atualização.", "Recuperação assistida", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return RecoveryWizard.Show(release, true, package) ? 20 : 1;
         }
         // Recovery has its own authenticated package gate and never bypasses it.
@@ -397,6 +437,13 @@ static class Program
         if (!updating) flow.Controls.Add(recovering);
         var archive = updating ? null : Field("Ficheiro .gvabackup (apenas para recuperação)");
         if (!updating) { var chooseArchive = new Button { Text = "Escolher backup…", Width = 180 }; chooseArchive.Click += (_, _) => { using var d = new OpenFileDialog { Filter = "Backup cifrado|*.gvabackup" }; if (d.ShowDialog() == DialogResult.OK) archive!.Text = d.FileName; }; flow.Controls.Add(chooseArchive); }
+        RecoveryOriginAnchor? originAnchor = null;
+        if (!updating) {
+            var chooseAnchor = RecoveryEvidenceDialogs.OriginAnchorButton(form, anchor => originAnchor = anchor);
+            chooseAnchor.Visible = false;
+            recovering.CheckedChanged += (_, _) => chooseAnchor.Visible = recovering.Checked;
+            flow.Controls.Add(chooseAnchor);
+        }
         var user = updating ? null : Field("Nome da conta de administrador da aplicação");
         var password = updating ? null : Field("Palavra-passe da conta (mínimo 12 caracteres)", true);
         var confirm = updating ? null : Field("Confirmar palavra-passe", true);
@@ -425,7 +472,10 @@ static class Program
             var request = new Dictionary<string, object?> { ["username"] = user?.Text, ["password"] = password?.Text, ["synthetic"] = demo.Checked, ["recovery_key"] = key.Text, ["recovery_password"] = phrase.Text };
             if (!updating) { request["http_port"] = (int)httpPort.Value; request["db_port"] = (int)dbPort.Value; }
             bool isRecovery = recovering.Checked;
-            if (isRecovery) request["archive"] = archive!.Text;
+            if (isRecovery) {
+                request["archive"] = archive!.Text;
+                if (originAnchor != null) request["origin_anchor"] = originAnchor;
+            }
             string action = isRecovery ? "recover" : updating ? "update" : "install";
             phaseTimer.Start();
             bool success = await WizardOperation.Execute(form, button, progress, status,
@@ -437,7 +487,7 @@ static class Program
                 error => error is UserError && !string.IsNullOrWhiteSpace(error.Message) ? error.Message : "A operação falhou. Preserve os dados e contacte a informática. Categoria: " + error.GetType().Name);
             phaseTimer.Stop();
             if (success) {
-                MessageBox.Show(form, isRecovery ? "Backup restaurado e verificado. Serviços bloqueados até à conferência da informática. Não há publicação automática." : "Operação concluída. Dados e chaves conservados. Abra a aplicação pelo atalho.", "Gestão Vertente Aveludada");
+                MessageBox.Show(form, isRecovery ? WizardOperation.IsolatedRecovery : "Operação concluída. Dados e chaves conservados. Abra a aplicação pelo atalho.", "Gestão Vertente Aveludada");
                 form.DialogResult = DialogResult.OK; form.Close();
             } else MessageBox.Show(form, status.Text, Installed ? "Preparação interrompida — dados preservados" : "Reveja os campos e tente novamente", MessageBoxButtons.OK, MessageBoxIcon.Error);
         };
@@ -515,10 +565,16 @@ sealed class Dashboard : Form
         var layout = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, Padding = new Padding(20) }; Controls.Add(layout);
         layout.Controls.Add(new Label { Text = "Gestão Vertente Aveludada — versão " + Program.State.GetProperty("version").GetString(), Width = 500, Height = 40 });
         string backup = Path.Combine(Program.Root, "runtime/backup/last-success.txt");
-        layout.Controls.Add(new Label { Text = File.Exists(backup) ? "Backups automáticos ativos. A informática deve verificar cópias e restauros regularmente." : "Confirme com a informática a configuração e a última cópia de segurança.", Width = 500, Height = 55 });
+        string serviceStatus = WizardOperation.RecoveryAwaitingApproval(Program.Root)
+            ? WizardOperation.Phase(Program.Root)
+            : File.Exists(Path.Combine(Program.Root, "maintenance.json")) ? "Manutenção em curso ou pendente. Confirme o estado com a informática."
+            : File.Exists(backup) ? "Existe um registo de backup anterior. A informática deve verificar cópias e restauros regularmente."
+            : "Confirme com a informática a configuração e a última cópia de segurança.";
+        layout.Controls.Add(new Label { Text = serviceStatus, Width = 500, Height = 55 });
         var open = new Button { Text = "Abrir a aplicação", Width = 250, Height = 45 };
         open.Click += (_, _) => { try {
-            if (File.Exists(Path.Combine(Program.Root, "maintenance.json"))) throw new UserError("Instalação em manutenção. Contacte a informática; não apague dados.");
+            if (File.Exists(Path.Combine(Program.Root, "maintenance.json"))) throw new UserError(
+                WizardOperation.RecoveryAwaitingApproval(Program.Root) ? WizardOperation.RecoveryPendingApproval : "Instalação em manutenção. Contacte a informática; não apague dados.");
             using var pg = new ServiceController("GVAPostgres17"); using var web = new ServiceController("GVAWeb");
             if (pg.Status != ServiceControllerStatus.Running || web.Status != ServiceControllerStatus.Running) throw new UserError("Os serviços estão a iniciar ou indisponíveis. Aguarde e contacte a informática se persistir.");
             Process.Start(new ProcessStartInfo("http://127.0.0.1:" + Program.State.GetProperty("http_port").GetInt32() + "/") { UseShellExecute = true });
@@ -533,11 +589,24 @@ sealed class NativeService : ServiceBase
 {
     readonly string kind;
     Process? child;
+    bool IsGateway => kind is "publisher" or "receiver" or "wifi";
     volatile bool stopping;
     string stopFile = "";
     public NativeService(string kind)
     { this.kind = kind; ServiceName = kind switch { "postgres" => "GVAPostgres17", "web" => "GVAWeb", "backup" => "GVABackup", "publisher" => "GVAPublisher", "receiver" => "GVASheetReceiver", "wifi" => "GVAManagementWifi", _ => throw new ArgumentException("Serviço inválido") }; CanShutdown = true; }
     protected override void OnStart(string[] args)
+    {
+        try {
+            if (IsGateway) GatewayJob.Enter(ServiceName);
+            StartChild();
+        }
+        catch {
+            if (IsGateway) Environment.Exit(1067);
+            throw;
+        }
+    }
+
+    void StartChild()
     {
         RequestAdditionalTime(120000);
         stopFile = Path.Combine(Program.Root, "runtime", kind, "stop-" + Guid.NewGuid().ToString("N"));
@@ -550,8 +619,13 @@ sealed class NativeService : ServiceBase
         string errorFile = Path.Combine(Program.Root, "runtime", kind, "last-error.txt");
         child.ErrorDataReceived += (_, e) => { if (e.Data != null) try { if (!File.Exists(errorFile) || new System.IO.FileInfo(errorFile).Length < 131072) File.AppendAllText(errorFile, e.Data + Environment.NewLine); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } };
         child.BeginErrorReadLine();
+        child.Exited += (_, _) => {
+            if (stopping) return;
+            if (IsGateway) Environment.Exit(1067);
+            ExitCode = 1067;
+            Stop();
+        };
         child.EnableRaisingEvents = true;
-        child.Exited += (_, _) => { if (!stopping) { ExitCode = 1067; Stop(); } };
         var deadline = DateTime.UtcNow.AddSeconds(kind == "postgres" ? 240 : 100);
         var extend = DateTime.UtcNow;
         while (!File.Exists(stopFile + ".ready"))
@@ -569,6 +643,15 @@ sealed class NativeService : ServiceBase
     protected override void OnStop()
     {
         stopping = true;
+        try { StopChild(); }
+        catch {
+            if (IsGateway) Environment.Exit(1067);
+            throw;
+        }
+    }
+
+    void StopChild()
+    {
         try { RequestAdditionalTime(100000); } catch (InvalidOperationException) { /* Windows shutdown; WAL remains durable. */ }
         File.WriteAllText(stopFile, "stop");
         // Never forcibly kill the database. PostgreSQL fast shutdown rolls back only

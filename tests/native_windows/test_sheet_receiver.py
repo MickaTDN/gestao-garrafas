@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from native_windows.package import UnsafeOperation
 from native_windows.publisher import render as render_publisher
-from native_windows.sheet_receiver import approved, control, prepare_account, render
+from native_windows.sheet_receiver import approved, prepare_account, render, validate_config
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -39,6 +39,12 @@ class SheetReceiverProfileTests(TestCase):
             "proxy_token": secrets.token_hex(32),
             "devices": {"a" * 64: str(uuid.uuid4())},
         }
+
+    def test_approval_validates_public_settings_before_a_token_exists(self):
+        self.config.pop("proxy_token")
+        validate_config(self.root, self.release, self.config)
+        with self.assertRaises(UnsafeOperation):
+            render(self.root, self.release, self.config)
 
     def test_receiver_exposes_only_authenticated_post_not_stock_or_admin_routes(self):
         text = render(self.root, self.release, self.config)
@@ -127,30 +133,10 @@ class SheetReceiverProfileTests(TestCase):
         self.assertNotIn("proxy_pass", after)
         self.assertIn("limit_except GET", after)
 
-    def test_activation_requires_explicit_it_approval_and_failure_removes_marker(self):
-        (self.root / "runtime/receiver").mkdir(parents=True)
-        with (
-            patch("native_windows.sheet_receiver.administrator"),
-            patch("native_windows.sheet_receiver.stop"),
-            patch("native_windows.sheet_receiver.native"),
-        ):
-            with self.assertRaises(UnsafeOperation):
-                control(self.root, {"enable": True})
-            self.assertFalse(approved(self.root))
-            with patch("native_windows.windows.service_state", return_value=1):
-                with self.assertRaises(UnsafeOperation):
-                    control(self.root, {"enable": True, "it_network_ready": True})
-            self.assertFalse(approved(self.root))
-            with patch("native_windows.windows.service_state", return_value=4):
-                control(self.root, {"enable": True, "it_network_ready": True})
-            self.assertTrue(approved(self.root))
-            control(self.root, {"enable": False})
-            self.assertFalse(approved(self.root))
-
     def test_opt_in_on_older_installation_adds_only_exact_receiver_read_grants(self):
         with patch("native_windows.sheet_receiver.native") as command:
             prepare_account(self.root)
-        self.assertEqual(command.call_count, 8)
+        self.assertEqual(command.call_count, 7)
         for args in command.call_args_list:
             text = " ".join(args.args[0])
             self.assertNotIn("owner.json", text)
