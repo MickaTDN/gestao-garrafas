@@ -43,15 +43,16 @@ class StockListForm(StockFilterForm):
     )
 
     def __init__(self, *args, include_inactive, **kwargs):
+        kwargs.setdefault("label_suffix", "")
         super().__init__(*args, **kwargs)
         states = [("active", "Ativas")]
-        sector = self.fields["sector"]
-        sector.widget = SectorSelect()
-        sector.queryset = sector.queryset
+        sectors = self.fields["sector"].queryset
         if include_inactive:
             states += [("inactive", "Inativas"), ("all", "Ativas e inativas")]
             self.fields["location"].queryset = Location.objects.order_by("name")
-            sector.queryset = Sector.objects.select_related("location").order_by("location__name", "name")
+            sectors = Sector.objects.select_related("location").order_by("location__name", "name")
+        self.fields["sector"].widget = SectorSelect()
+        self.fields["sector"].queryset = sectors
         self.fields["state"].choices = states
 
 

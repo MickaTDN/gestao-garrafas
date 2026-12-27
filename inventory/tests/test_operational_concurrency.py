@@ -8,6 +8,7 @@ from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, close_old_connections, connection, transaction
 from django.test import TransactionTestCase, skipUnlessDBFeature
+from django.urls import reverse
 
 from inventory import operations
 from inventory.models import AuditEvent, Location, LocationChange, Movement, Reference, Sector
@@ -91,6 +92,10 @@ class OperationalConcurrencyTests(TransactionTestCase):
         self.ref.refresh_from_db()
         self.assertEqual(self.ref.current_stock, 14)
         self.assertEqual(draft.audit_events.filter(action="movement.confirmed").count(), 1)
+        self.client.force_login(self.admin)
+        dashboard = self.client.get(reverse("web:home"))
+        self.assertEqual(dashboard.context["confirmed_counts"], {"entry": 1, "exit": 0})
+        self.assertEqual(dashboard.context["total_stock"], 24)
 
     def test_inventory_and_entry_cannot_silently_overwrite_each_other(self):
         inventory, entry = self.reviewed("inventory", units=8), self.reviewed("entry", units=2)
