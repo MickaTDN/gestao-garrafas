@@ -31,6 +31,11 @@ internal static class RecoveryWizard
 
     internal static bool Show(string release, bool recovering, string? package = null, Func<string>? publish = null)
     {
+        if (recovering && WizardOperation.RecoveryAwaitingApproval(Program.Root)) {
+            MessageBox.Show(WizardOperation.RecoveryPendingApproval + "\n\nEm Manutenção, escolha «Aprovar recuperação após conferência (informática)».",
+                "Recuperação a aguardar aprovação");
+            return false;
+        }
         bool configured = false;
         if (!recovering) {
             try { configured = Run(release, "backup-status", new {}).GetProperty("configured").GetBoolean(); }
@@ -42,9 +47,7 @@ internal static class RecoveryWizard
         void Label(string text, int height = 45) => flow.Controls.Add(new Label { Text = text, Width = 590, Height = height });
         TextBox Field(string label, bool secret = false) { Label(label); var field = new TextBox { Width = 580, UseSystemPasswordChar = secret }; flow.Controls.Add(field); return field; }
         bool interrupted = recovering && File.Exists(Path.Combine(Program.Root, "maintenance.json"));
-        Label(recovering && WizardOperation.RecoveryAwaitingApproval(Program.Root)
-            ? WizardOperation.Phase(Program.Root)
-            : interrupted ? "Deixe a cópia em branco para procurar a cópia local anterior à atualização. Use a credencial original. A instalação e o diário anteriores ficam preservados."
+        Label(interrupted ? "Deixe a cópia em branco para procurar a cópia local anterior à atualização. Use a credencial original. A instalação e o diário anteriores ficam preservados."
             : recovering ? "Selecione a cópia e a credencial. A recuperação usa um cluster novo e preserva os dados anteriores. Confirme que a instalação de origem está parada."
             : "Guarde a cópia e o instalador da mesma versão fora deste computador. Guarde a frase separadamente. A cópia é cifrada, autenticada e testada por restauro.", 60);
         var archive = Field(recovering ? "Cópia .gvabackup" : "Guardar cópia .gvabackup (ficheiro novo)");
@@ -57,6 +60,8 @@ internal static class RecoveryWizard
         TextBox? confirm = recovering ? null : Field("Confirmar frase de recuperação portátil", true);
         credential.Visible = recovering || !configured;
         if (confirm != null) confirm.Visible = !configured;
+        RecoveryOriginAnchor? originAnchor = null;
+        if (recovering) flow.Controls.Add(RecoveryEvidenceDialogs.OriginAnchorButton(form, anchor => originAnchor = anchor));
         // Hide the labels of the unused phrase fields too.
         if (configured) {
             int i = flow.Controls.IndexOf(credential); flow.Controls[i - 1].Visible = false;
@@ -86,6 +91,7 @@ internal static class RecoveryWizard
         button.Click += async (_, _) => {
             if (!recovering && !configured && (credential.Text.Length < 16 || credential.Text != confirm!.Text)) { MessageBox.Show(form, "Use pelo menos 16 caracteres e confirme a mesma frase. Guarde-a separadamente do computador."); return; }
             var request = new Dictionary<string, object?> { [recovering ? "archive" : "destination"] = archive.Text, [recovering ? "credential" : "portable_password"] = credential.Text };
+            if (recovering && originAnchor != null) request["origin_anchor"] = originAnchor;
             if (legacyPackage != null && !string.IsNullOrWhiteSpace(legacyPackage.Text))
                 request["source_package"] = legacyPackage.Text;
             if (!string.IsNullOrWhiteSpace(kit.Text)) {
@@ -120,8 +126,10 @@ internal static class RecoveryWizard
                     summary += "Manifesto do instalador (SHA-256): " + preview.GetProperty("package_sha256").GetString() + "\n";
                     var producer = preview.GetProperty("producer");
                     summary += producer.GetProperty("status").GetString() switch {
+                        "verified" when producer.GetProperty("anchor").GetString() == "operator-supplied" =>
+                            "Assinatura da cópia confirmada pela âncora independente fornecida.\n",
                         "verified" => "Assinatura da cópia confirmada pela origem já registada.\n",
-                        "signed-unpinned" => "A cópia está assinada. Confirme a impressão digital por um canal independente: " + producer.GetProperty("sha256").GetString() + "\n",
+                        "signed-unpinned" => "A assinatura é válida. A origem ainda precisa de prova independente. Para a verificar, forneça a âncora obtida fora da cópia e volte à pré-visualização.\n",
                         _ => "Cópia de formato anterior com integridade verificada e sem prova assinada do produtor.\n"
                     };
                     var phase = preview.GetProperty("maintenance").GetString();

@@ -24,17 +24,27 @@ assinatura empresarial e aprovação. Nenhum instalador é publicado por este PR
 5. Na instalação escolha **Recuperar cópia de segurança**; também está disponível
    posteriormente no mesmo menu de manutenção. Selecione o ficheiro e a credencial.
    Um backup antigo continua a precisar do kit/código ou da chave/frase originais.
-6. Reveja versão, origem e número de registos. Confirme expressamente a substituição
+6. Se já dispõe de prova independente da origem, escolha **Fornecer âncora
+   independente**. Introduza o UUID da instalação de origem e o SHA-256 da chave
+   pública SPKI, ou importe um JSON com os campos `instance` e `sha256`.
+   Obtenha ambos fora do backup. O assistente usa a mesma âncora na pré-visualização
+   e no restauro.
+7. Reveja versão, origem e número de registos. Confirme expressamente a substituição
    pelo estado do backup, que a origem está parada/isolada e que conferiu os
    movimentos e exportações posteriores ao backup. Esta aprovação de identidade
    e histórico, já exigida pela recuperação anterior, continua obrigatória. Alterações posteriores ao
    backup não fazem parte dessa fotografia. Não execute duas cópias da mesma origem.
-7. Aguarde a mensagem **Recuperação isolada**. Os dados foram restaurados e
+8. Aguarde a mensagem **Recuperação isolada**. Os dados foram restaurados e
    reconciliados. O PostgreSQL local fica disponível apenas para operações
    autorizadas de reconciliação. Os serviços operacionais ficam bloqueados.
-8. Em **Manutenção**, a informática aprova a recuperação após conferência.
-   O arranque local exige essa aprovação explícita e uma nova validação.
-   Confirme também a [prova independente de origem](windows-gateway-audit.md#procedimento-de-recibo-independente).
+9. Em **Manutenção**, escolha **Aprovar recuperação após conferência (informática)**.
+   Para uma cópia legada ou assinada cuja origem não esteja autenticada, escolha
+   **Importar recibo histórico** e selecione o ficheiro `.sig` ou `.txt` com a
+   assinatura em Base64. O recibo tem de corresponder a este restauro. A chave
+   privada da autoridade de assinatura fica fora do destino. O arranque local
+   exige confirmação explícita, nova validação e verificação dos serviços.
+   Pode cancelar e voltar à aprovação enquanto o restauro aguarda aprovação.
+   [Prova independente de origem](windows-gateway-audit.md#procedimento-de-recibo-independente)
 
 Para reinstalar no mesmo Windows, a desinstalação conserva ProgramData e os
 backups externos. O assistente de recuperação preserva a pasta anterior e cria

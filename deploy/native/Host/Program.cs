@@ -284,10 +284,19 @@ static class Program
         if (!admin) { Process.Start(new ProcessStartInfo(Environment.ProcessPath!, "--maintenance") { UseShellExecute = true, Verb = "runas" }); return; }
         using var form = new Form { Text = "Manutenção — informática", Width = 620, Height = 650 };
         var layout = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, Padding = new Padding(20) }; form.Controls.Add(layout);
-        layout.Controls.Add(new Label { Text = "Operações autorizadas de manutenção. Crie e recupere cópias cifradas com conferência antes da substituição.", Width = 510, Height = 60 });
+        const string maintenanceIntro = "Operações autorizadas de manutenção. Crie e recupere cópias cifradas com conferência antes da substituição.";
+        var maintenanceStatus = new Label { Text = WizardOperation.RecoveryAwaitingApproval(Root) ? WizardOperation.RecoveryPendingApproval : maintenanceIntro, Width = 510, Height = 60 };
+        layout.Controls.Add(maintenanceStatus);
+        bool approvingRecovery = false;
+        form.FormClosing += (_, e) => { if (approvingRecovery && e.CloseReason == CloseReason.UserClosing) e.Cancel = true; };
+        void RefreshRecoveryStatus() =>
+            maintenanceStatus.Text = WizardOperation.RecoveryAwaitingApproval(Root) ? WizardOperation.RecoveryPendingApproval : maintenanceIntro;
         void Button(string label, Action action, bool showCompletion = true) { var b = new Button { Text = label, Width = 450, Height = 45 }; b.Click += async (_, _) => { b.Enabled = false; try { await Task.Run(action); if (showCompletion) MessageBox.Show("Operação concluída."); } catch (Exception e) { MessageBox.Show(e is UserError ? e.Message : "Falha; preserve os dados e contacte a informática."); } finally { b.Enabled = true; } }; layout.Controls.Add(b); }
         Button("Criar cópia de segurança", () => form.Invoke(() => RecoveryWizard.Show(Release, false)));
-        Button("Recuperar cópia de segurança", () => form.Invoke(() => RecoveryWizard.Show(Release, true, Directory.GetParent(Release)!.FullName)), showCompletion: false);
+        Button("Recuperar cópia de segurança", () => form.Invoke(() => {
+            RecoveryWizard.Show(Release, true, Directory.GetParent(Release)!.FullName);
+            RefreshRecoveryStatus();
+        }), showCompletion: false);
         if (Channel == "synthetic") {
             Button("Dados privados da demonstração", () => form.Invoke(() => SyntheticDemoWizard.ShowCredentials(form, Channel, Root)));
             Button("Abrir kit cifrado de demonstração", () => form.Invoke(() => SyntheticDemoWizard.OpenKit(Channel)));
@@ -300,11 +309,24 @@ static class Program
             form.Invoke(() => { if (MessageBox.Show("A informática confirmou DNS, HTTPS confiável, certificados por dispositivo, CRL e firewall restrita? Não criar encaminhamento de portas na Internet.", "Aprovação de rede", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes) Run(Release, "enable-publisher", input: new { it_network_ready = true }); });
         });
         Button("Aprovar recuperação após conferência (informática)", () => {
-            form.Invoke(() => {
-                if (MessageBox.Show(form, "Confirmou a integridade, a sequência Android e TODAS as entradas exportadas após o backup? A origem anterior está isolada e parada? Os serviços operacionais só arrancam após esta aprovação explícita e uma nova validação do restauro.", "Conferência obrigatória", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
-                Run(Release, "approve-recovery", input: new { confirmed_identity_history = true });
-                MessageBox.Show(form, "Aprovação e nova validação concluídas. Os serviços locais da aplicação estão operacionais. O acesso pela rede exige aprovação separada.", "Recuperação aprovada");
+            var request = (RecoveryApprovalRequest?)form.Invoke(() => {
+                if (!WizardOperation.RecoveryAwaitingApproval(Root)) {
+                    MessageBox.Show(form, "Não há um restauro reconciliado a aguardar aprovação. Se a ativação foi interrompida, preserve os comprovativos e peça à informática que confirme o estado dos serviços.", "Aprovação da recuperação");
+                    return null;
+                }
+                return RecoveryEvidenceDialogs.RequestApproval(form);
             });
+            if (request == null) return;
+            form.Invoke(() => {
+                approvingRecovery = true;
+                maintenanceStatus.Text = "A verificar a autorização, a reconciliação e os serviços locais…";
+            });
+            try {
+                Run(Release, "approve-recovery", input: request);
+                form.Invoke(() => MessageBox.Show(form, "Aprovação e nova validação concluídas. Os serviços locais da aplicação estão operacionais. O acesso pela rede exige aprovação separada.", "Recuperação aprovada"));
+            } finally {
+                form.Invoke(() => { approvingRecovery = false; RefreshRecoveryStatus(); });
+            }
         }, showCompletion: false);
         Button("Preparar receção de folhas Wi-Fi (informática)", () => form.Invoke(() => {
             using var d = new OpenFileDialog { Filter = "Configuração aprovada|*.json" };
@@ -373,9 +395,8 @@ static class Program
             return AutomaticUpdate(release, package);
         }
         if (Interrupted) {
-            MessageBox.Show(WizardOperation.RecoveryAwaitingApproval(Root)
-                ? WizardOperation.RecoveryPendingApproval
-                : "Há manutenção interrompida. A recuperação preserva a instalação e exige uma cópia autenticada anterior à atualização.", "Recuperação assistida", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            if (!WizardOperation.RecoveryAwaitingApproval(Root))
+                MessageBox.Show("Há manutenção interrompida. A recuperação preserva a instalação e exige uma cópia autenticada anterior à atualização.", "Recuperação assistida", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return RecoveryWizard.Show(release, true, package) ? 20 : 1;
         }
         // Recovery has its own authenticated package gate and never bypasses it.
@@ -416,6 +437,13 @@ static class Program
         if (!updating) flow.Controls.Add(recovering);
         var archive = updating ? null : Field("Ficheiro .gvabackup (apenas para recuperação)");
         if (!updating) { var chooseArchive = new Button { Text = "Escolher backup…", Width = 180 }; chooseArchive.Click += (_, _) => { using var d = new OpenFileDialog { Filter = "Backup cifrado|*.gvabackup" }; if (d.ShowDialog() == DialogResult.OK) archive!.Text = d.FileName; }; flow.Controls.Add(chooseArchive); }
+        RecoveryOriginAnchor? originAnchor = null;
+        if (!updating) {
+            var chooseAnchor = RecoveryEvidenceDialogs.OriginAnchorButton(form, anchor => originAnchor = anchor);
+            chooseAnchor.Visible = false;
+            recovering.CheckedChanged += (_, _) => chooseAnchor.Visible = recovering.Checked;
+            flow.Controls.Add(chooseAnchor);
+        }
         var user = updating ? null : Field("Nome da conta de administrador da aplicação");
         var password = updating ? null : Field("Palavra-passe da conta (mínimo 12 caracteres)", true);
         var confirm = updating ? null : Field("Confirmar palavra-passe", true);
@@ -444,7 +472,10 @@ static class Program
             var request = new Dictionary<string, object?> { ["username"] = user?.Text, ["password"] = password?.Text, ["synthetic"] = demo.Checked, ["recovery_key"] = key.Text, ["recovery_password"] = phrase.Text };
             if (!updating) { request["http_port"] = (int)httpPort.Value; request["db_port"] = (int)dbPort.Value; }
             bool isRecovery = recovering.Checked;
-            if (isRecovery) request["archive"] = archive!.Text;
+            if (isRecovery) {
+                request["archive"] = archive!.Text;
+                if (originAnchor != null) request["origin_anchor"] = originAnchor;
+            }
             string action = isRecovery ? "recover" : updating ? "update" : "install";
             phaseTimer.Start();
             bool success = await WizardOperation.Execute(form, button, progress, status,

@@ -107,11 +107,15 @@ PostgreSQL local para conferência. `recovery-preview` informa que a operação
 exige aprovação separada. Conservar `recovery-verified.json` e o diário. A
 contraprova do recibo fica no diretório `RecoveryControl` reservado à informática.
 
-Fornecer `origin_anchor` previamente registada por canal independente.
+Fornecer `origin_anchor` previamente registada por canal independente. No
+assistente, introduzir o UUID e a impressão digital SHA-256 do SPKI ou importar
+um JSON com `instance` e `sha256`.
 `approve-recovery` só abre o diário após nova comparação da prova lógica,
 verificação do pacote e conferência explícita da informática. Para prova
 `signed-unpinned` ou `legacy`, a autoridade já autorizada do pacote pode
-atestar evidência histórica recolhida separadamente. A entrada JSON por stdin
+atestar evidência histórica recolhida separadamente. Em Manutenção, importar
+só o ficheiro `.sig` ou `.txt` com a assinatura Base64, durante a aprovação.
+A entrada JSON por stdin
 de `approve-recovery` inclui `confirmed_identity_history: true` e
 `historical_receipt`, a assinatura ECDSA P-256/SHA-256 em Base64 dos bytes
 canónicos do recibo local, com o prefixo de domínio definido em
@@ -144,3 +148,21 @@ o source_digest. Se faltar uma evidência antiga, não produzir um novo restauro
 só para recriar um recibo: reconciliar em leitura e classificar como não
 comprovado. A homologação exige âncora independente, vinculação ao destino e
 operação, e evidência externa da reconciliação.
+
+### Ensaios pendentes em Windows descartável
+
+- Recuperar num destino novo com âncora introduzida manualmente e repetir com
+  importação de JSON numa fixture nova. Testar UUID ou SHA-256 divergentes,
+  ficheiro adulterado e troca da âncora entre pré-visualização e confirmação.
+- Em Manutenção, ensaiar a aprovação com o recibo correspondente, um recibo
+  inválido e recibos de outra cópia, destino e operação. Cancelar com a assinatura
+  importada e confirmar que os dados e comprovativos se mantêm e que a aplicação
+  continua bloqueada.
+- Interromper a aprovação antes de libertar o diário e voltar à opção de
+  aprovação. Confirmar que não se repete o restauro, que se usa o mesmo recibo e
+  que só se anuncia a disponibilidade após validar os serviços. Se houver uma
+  interrupção abrupta depois de retirar o diário, preservar o recibo durável da
+  aprovação e reconciliar os serviços com a informática antes de qualquer
+  intervenção. Esse intervalo exige validação específica.
+- Confirmar que o percurso silencioso também termina em isolamento e deixa
+  a entrada em funcionamento dependente da aprovação em Manutenção.

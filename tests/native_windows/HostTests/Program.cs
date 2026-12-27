@@ -32,6 +32,7 @@ internal static class Tests
                 throw new Exception("Isolated recovery message missing");
             File.Delete(journal);
             if (WizardOperation.RecoveryAwaitingApproval(root)) throw new Exception("Stale recovery message");
+            RecoveryEvidenceTests.Verify(root);
         } finally { if (Directory.Exists(temp)) Directory.Delete(temp, true); }
         Control.CheckForIllegalCrossThreadCalls = true;
         int result = 1;
@@ -52,6 +53,16 @@ internal static class Tests
                     () => { Check(!button.Enabled && progress.Visible); return Task.Delay(25); }, e => e.GetType().Name);
                 Check(success && button.Enabled && form.ControlBox && !progress.Visible);
                 Console.WriteLine("PASS: STA wizard progress, failure message, button restoration and success");
+                using var cancel = new System.Windows.Forms.Timer { Interval = 25 };
+                cancel.Tick += (_, _) => {
+                    var dialog = Application.OpenForms.Cast<Form>().FirstOrDefault(f => f.Owner == form);
+                    if (dialog == null) return;
+                    cancel.Stop();
+                    dialog.CancelButton!.PerformClick();
+                };
+                cancel.Start();
+                Check(RecoveryEvidenceDialogs.RequestApproval(form) == null);
+                Console.WriteLine("PASS: cancelling recovery approval returns no request");
                 result = 0;
             } catch (Exception e) { Console.WriteLine("FAIL: wizard " + e.GetType().Name); }
             finally { form.Close(); }
