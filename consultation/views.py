@@ -1,12 +1,13 @@
 import json
 
 from django import forms
+from django.contrib.auth.decorators import login_required
 from django.core.exceptions import ValidationError
 from django.http import HttpResponse
 from django.shortcuts import render
 from django.views.decorators.http import require_http_methods
 
-from web.views import permission_required
+from accounts.permissions import require_signed_stock_export
 
 from .exports import export_snapshot
 
@@ -25,9 +26,10 @@ class StockExportForm(forms.Form):
     )
 
 
-@permission_required("export")
+@login_required
 @require_http_methods(["GET", "POST"])
 def export(request):
+    require_signed_stock_export(request.user)
     error = ""
     form = StockExportForm(request.POST if request.method == "POST" else None)
     if request.method == "POST" and form.is_valid():

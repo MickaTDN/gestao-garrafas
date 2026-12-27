@@ -52,6 +52,41 @@ class BrowserSmokeTests(StaticLiveServerTestCase):
         self.addCleanup(self.playwright.stop)
         self.addCleanup(self.browser.close)
 
+    def test_stock_keyboard_search_keeps_focus_and_exports_the_results(self):
+        self.database_call(lambda: Reference.objects.create(
+            code="SYN-STOCK-OTHER", name="Outra garrafa fictícia",
+            location_id=self.location_id, current_stock=1,
+        ))
+        page = self.browser.new_page(accept_downloads=True)
+        self.addCleanup(page.close)
+        page.goto(self.live_server_url + reverse("web:home"))
+        page.get_by_label("Utilizador", exact=True).fill(self.viewer.username)
+        page.get_by_label("Palavra-passe", exact=True).fill(self.password)
+        page.get_by_role("button", name="Entrar", exact=True).click()
+        quick = page.get_by_role("searchbox", name="Pesquisar referência")
+        quick.fill("SYN-001")
+        quick.press("Enter")
+        expect(page.get_by_role("heading", name="Consultar stock")).to_be_visible()
+        results = page.locator("#stock-results")
+        expect(results.locator("tbody tr")).to_have_count(1)
+        expect(results).to_contain_text("Referência fictícia azul")
+        expect(results).to_contain_text("15 garrafas")
+        search = page.get_by_label("Designação, ano ou código", exact=True)
+        search.fill("SYN-STOCK-OTHER")
+        search.press("Enter")
+        expect(results).to_contain_text("Outra garrafa fictícia")
+        expect(results).not_to_contain_text("Referência fictícia azul")
+        expect(search).to_be_focused()
+        search.press("Tab")
+        expect(page.get_by_label("Localização", exact=True)).to_be_focused()
+        with page.expect_download() as downloaded:
+            results.get_by_role("link", name="Exportar Excel").press("Enter")
+        self.assertEqual(downloaded.value.suggested_filename, "gestao-garrafas-stock-filtrado.xlsx")
+        # The public keyboard entry points include explicit names for filters
+        # and a polite live region for the changing results.
+        expect(results).to_have_attribute("aria-live", "polite")
+        expect(page.get_by_label("Estado do stock", exact=True)).to_be_visible()
+
     def test_desktop_and_mobile_authenticated_stock(self):
         self.database_call(
             lambda: Reference.objects.create(

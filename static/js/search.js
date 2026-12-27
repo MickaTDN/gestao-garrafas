@@ -53,6 +53,10 @@
       return;
     }
     const link = event.target.closest('a');
+    if (link?.matches('[data-stock-export]') && target.getAttribute('aria-busy') === 'true') {
+      event.preventDefault();
+      return;
+    }
     if (link && link.getAttribute('href').startsWith('?')) { event.preventDefault(); search(new URL(link.href)); }
   });
   if (operation) operation.addEventListener('submit', () => {

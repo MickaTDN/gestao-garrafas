@@ -78,7 +78,7 @@ class WebTests(TestCase):
                     400 if name in ("entry", "exit", "inventory") else 405,
                 )
 
-    def test_search_by_name_only(self):
+    def test_stock_search_by_name(self):
         self.reference.name = "Azul sintética"
         self.reference.save()
         response = self.client.get(reverse("web:stock"), {"q": "AZUL"})
@@ -87,13 +87,13 @@ class WebTests(TestCase):
         self.assertContains(response, "2 cx + 1 un.")
         self.assertEqual(response.context["page_obj"].paginator.count, 1)
 
-    def test_stock_ignores_removed_location_sector_filters(self):
+    def test_stock_rejects_sector_from_another_location(self):
         response = self.client.get(
             reverse("web:stock"), {"sector": self.sector.pk, "location": self.other_location.pk}
         )
-        self.assertEqual(response.context["page_obj"].paginator.count, 2)
-        self.assertNotContains(response, 'name="location"')
-        self.assertNotContains(response, 'name="sector"')
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.context["page_obj"].paginator.count, 0)
+        self.assertContains(response, "O setor não pertence à localização escolhida.", status_code=400)
 
     def test_empty_search_does_not_show_unrelated_rows(self):
         response = self.client.get(reverse("web:stock"), {"q": "ausente-xyz"})
@@ -107,9 +107,10 @@ class WebTests(TestCase):
         self.reference.save()
         response = self.client.get(reverse("web:stock"), {"q": "Referência sintética"})
         self.assertEqual(response.context["page_obj"].paginator.count, 1)
-        self.assertContains(
-            self.client.get(reverse("web:reference-detail", args=[self.reference.pk])), "Inativa"
-        )
+        detail = reverse("web:reference-detail", args=[self.reference.pk])
+        self.assertEqual(self.client.get(detail).status_code, 404)
+        self.client.force_login(self.admin)
+        self.assertContains(self.client.get(detail), "Inativa")
 
     def test_stock_is_paginated_without_losing_filter(self):
         Reference.objects.bulk_create(

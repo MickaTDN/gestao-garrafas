@@ -28,6 +28,7 @@ urlpatterns = [
     path('folhas-pendentes/dispositivo/<uuid:pk>/revogar/',pending_sheets.revoke,name='sheet-revoke'),
     path("", views.home, name="home"),
     path("stock/", views.stock, name="stock"),
+    path("stock/exportar/", exports.stock_export, name="stock-export"),
     path("stock/<int:pk>/", views.reference_detail, name="reference-detail"),
     path("historico/", views.history, name="history"),
     path("definicoes/", views.settings, name="settings"),

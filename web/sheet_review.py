@@ -146,6 +146,10 @@ def summary(sheet):
     }
 
 
+def pending_for_review():
+    return PendingSheet.objects.exclude(actions__kind__in=["confirmed", "rejected"])
+
+
 @administrator_required
 @require_http_methods(["GET"])
 def listing(request, kind):
@@ -155,7 +159,7 @@ def listing(request, kind):
         sheets = sheets.filter(actions__kind=state)
     elif state != "all":
         state = "pending"
-        sheets = sheets.exclude(actions__kind__in=["confirmed", "rejected"])
+        sheets = pending_for_review().filter(payload__kind=kind).order_by("received_at", "pk")
     page = Paginator(sheets, 25).get_page(request.GET.get("page"))
     return render(
         request,

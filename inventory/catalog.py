@@ -26,15 +26,19 @@ def _name(value):
     return value
 
 
+def _name_key(name):
+    return " ".join(name.split()).casefold()
+
+
 def matching_references(name):
     """Match globally without rewriting historical names or folding accents."""
-    key = " ".join(name.split()).casefold()
+    key = _name_key(name)
     if not key:
         return []
     return [
         reference
         for reference in Reference.objects.select_related("location").order_by("code")
-        if " ".join(reference.name.split()).casefold() == key
+        if _name_key(reference.name) == key
     ]
 
 
@@ -78,8 +82,9 @@ def _next_reference_code():
 def save_reference(*, actor, data, reference_id=None):
     require_access(actor, "catalog_manage")
     catalogue_lock()
+    name = _name(data["name"])
     if reference_id is None:
-        matches = matching_references(_name(data["name"]))
+        matches = matching_references(name)
         if matches:
             raise DuplicateReferenceError(matches)
         reference = Reference(code=_next_reference_code(), current_stock=0)
@@ -87,6 +92,10 @@ def save_reference(*, actor, data, reference_id=None):
     else:
         reference = Reference.objects.select_for_update().get(pk=reference_id)
         before = _reference_state(reference)
+        if _name_key(name) != _name_key(reference.name):
+            matches = [match for match in matching_references(name) if match.pk != reference.pk]
+            if matches:
+                raise DuplicateReferenceError(matches)
     location = Location.objects.select_for_update().get(pk=data["location"].pk)
     sector = (
         Sector.objects.select_for_update().get(pk=data["sector"].pk) if data.get("sector") else None
@@ -95,7 +104,7 @@ def save_reference(*, actor, data, reference_id=None):
         raise ValidationError("Escolha uma localização e setor ativos.")
     if sector and sector.location_id != location.pk:
         raise ValidationError({"sector": "O setor não pertence à localização escolhida."})
-    reference.name = _name(data["name"])
+    reference.name = name
     reference.box_capacity = data.get("box_capacity")
     reference.location = location
     reference.sector = sector
