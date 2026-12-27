@@ -6,9 +6,9 @@
 <a class="btn secondary reference-choice inventory-choice" href="{{ reference.count_url }}" data-open-line="{{ reference.count_line_id }}" aria-label="Abrir contagem de {{ reference.name }}"><strong>{{ reference.name }}</strong><span class="inventory-position">{% if filter_location_id != reference.location_id %}{{ reference.location.name }} · {% endif %}{{ reference.sector.name|default:'Sem setor definido' }}</span><small>{{ reference.count_status }}{% if reference.count_checked %} · Contagem conferida{% endif %}</small></a>
 {% elif reference.active %}
 <button class="btn secondary reference-choice" name="action" value="add:{{ reference.pk }}" form="operation-form" aria-label="{{ reference.name }}" aria-describedby="ref-stock-{{ reference.pk }}"><strong>{{ reference.name }}</strong>{% if movement.kind == 'inventory' %}<span class="inventory-position">{% if filter_location_id != reference.location_id %}{{ reference.location.name }} · {% endif %}{{ reference.sector.name|default:'Sem setor definido' }}</span>{% endif %}<small id="ref-stock-{{ reference.pk }}">{{ reference.current_stock|stock_quantity:reference.box_capacity }}{% if movement.kind == 'inventory' %} · Ainda não contado{% endif %}</small></button>
-{% else %}
+{% elif access.catalog_manage %}
 <div class="lined row between wrapping"><div><strong>{{ reference.name }}</strong><p>{{ reference.current_stock|stock_quantity:reference.box_capacity }}</p></div>
-{% if access.catalog_manage %}<div><p class="chip warn">Esta referência já existe e está inativa. Código {{ reference.code }} · {{ reference.name }} · {{ reference.location }}. Código e histórico serão preservados.</p><button class="btn secondary" name="action" value="reactivate:{{ reference.pk }}" form="operation-form">Rever reativação de {{ reference.name }}</button></div>{% else %}<p>Referência inativa — contacte o administrador.</p>{% endif %}</div>
+<div><p class="chip warn">Esta referência já existe e está inativa. Código {{ reference.code }} · {{ reference.name }} · {{ reference.location }}. Código e histórico serão preservados.</p><button class="btn secondary" name="action" value="reactivate:{{ reference.pk }}" form="operation-form">Rever reativação de {{ reference.name }}</button></div></div>
 {% endif %}
 {% empty %}<p class="muted">Sem referências correspondentes disponíveis.</p>{% endfor %}
 

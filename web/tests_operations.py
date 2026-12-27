@@ -2,6 +2,7 @@ from django.contrib.auth import get_user_model
 from django.test import Client, TestCase
 from django.urls import reverse
 
+from accounts.models import AccessProfile
 from inventory import operations
 from inventory.documents import verified_bytes
 from inventory.models import AuditEvent, Location, Movement, Person, Reference, Sector
@@ -225,6 +226,81 @@ class OperationWebTests(TestCase):
         self.assertTrue(self.inactive.active)
         self.assertEqual(self.inactive.code, "WEBOP-3")
         self.assertEqual(Reference.objects.count(), 3)
+
+    def test_inactive_search_and_selection_require_catalogue_access_on_every_request(self):
+        profile = AccessProfile.objects.create(
+            name="Operador de pesquisa sintético", capabilities=["entry", "exit", "inventory", "catalog_manage"],
+        )
+        actor = get_user_model().objects.create_user(
+            username="webops-search", role="custom", access_profile=profile,
+        )
+        draft = operations.create_draft(actor=actor, kind="entry")
+        self.client.force_login(actor)
+        entry = reverse("web:entry")
+        edit = reverse("web:operation-edit", args=[draft.pk])
+        for url in (entry, edit):
+            self.assertContains(self.client.get(url, {"q": "Inativa", "partial": "references"}), self.inactive.name)
+
+        profile.capabilities = ["entry", "exit", "inventory"]
+        profile.save(update_fields=["capabilities"])
+        for url in (entry, edit, reverse("web:exit"), reverse("web:inventory")):
+            for partial in ("", "references"):
+                result = self.client.get(url, {"q": "Inativa", "partial": partial, "state": "all"})
+                self.assertNotContains(result, self.inactive.name)
+                self.assertNotContains(result, self.inactive.code)
+                self.assertFalse(result.context["refs_page"].object_list)
+        for url in (entry, edit):
+            result = self.client.get(url, {"q": "sintética", "partial": "references"})
+            self.assertContains(result, self.ref.name)
+            self.assertNotContains(result, self.inactive.name)
+            data = self.payload(self.client.get(url))
+            for selection in (
+                {"add_reference": self.inactive.pk},
+                {"action": f"add:{self.inactive.pk}"},
+                {"action": f"reactivate:{self.inactive.pk}"},
+            ):
+                result = self.client.post(url, {**data, **selection})
+                self.assertNotContains(result, self.inactive.name, status_code=400)
+                self.assertNotContains(result, self.inactive.code, status_code=400)
+        activation = reverse("web:operation-reactivate", args=[draft.pk, self.inactive.pk])
+        self.assertEqual(self.client.get(activation).status_code, 403)
+        self.assertEqual(self.client.post(activation, {"confirm": "yes"}).status_code, 403)
+        proposal = reverse("web:operation-reference", args=[draft.pk])
+        result = self.client.post(proposal, {"name": self.inactive.name, "location": self.location.pk})
+        self.assertNotContains(result, self.inactive.code, status_code=403)
+        draft.refresh_from_db()
+        self.inactive.refresh_from_db()
+        self.assertFalse(self.inactive.active)
+        self.assertEqual((draft.revision, Movement.objects.count(), draft.lines.count()), (0, 1, 0))
+
+    def test_entry_draft_keeps_deactivated_lines_private_and_can_still_be_cancelled(self):
+        profile = AccessProfile.objects.create(name="Entrada sintética", capabilities=["entry"])
+        actor = get_user_model().objects.create_user(
+            username="webops-draft", role="custom", access_profile=profile,
+        )
+        self.client.force_login(actor)
+        draft = operations.create_draft(actor=actor, kind="entry", references=[self.ref])
+        edit = reverse("web:operation-edit", args=[draft.pk])
+        data = self.payload(self.client.get(edit))
+        self.client.post(edit, {**data, "form-0-units": 2, "action": "review"})
+        draft.refresh_from_db()
+        self.assertIsNotNone(draft.review_token)
+        Reference.objects.filter(pk=self.ref.pk).update(active=False)
+        review = reverse("web:operation-review", args=[draft.pk])
+        for result in (
+            self.client.get(edit),
+            self.client.post(edit, {**data, "revision": draft.revision}),
+            self.client.get(review),
+            self.client.post(review, {"token": draft.review_token}),
+        ):
+            self.assertNotContains(result, self.ref.name, status_code=403)
+            self.assertNotContains(result, self.ref.code, status_code=403)
+        self.assertEqual(draft.lines.count(), 1)
+        self.assertEqual(Reference.objects.get(pk=self.ref.pk).current_stock, 10)
+        cancel = reverse("web:operation-cancel", args=[draft.pk])
+        self.assertRedirects(
+            self.client.post(cancel, {"confirm": "yes", "revision": draft.revision}), reverse("web:entry"),
+        )
 
     def test_save_before_new_reference_and_duplicate_guard_across_locations(self):
         draft = self.draft()

@@ -10,7 +10,7 @@ from django.db import IntegrityError, close_old_connections, connection, transac
 from django.test import TransactionTestCase, skipUnlessDBFeature
 from django.urls import reverse
 
-from inventory import operations
+from inventory import catalog, operations
 from inventory.models import AuditEvent, Location, LocationChange, Movement, Reference, Sector
 from inventory.services import confirm_movement
 
@@ -47,7 +47,7 @@ class OperationalConcurrencyTests(TransactionTestCase):
         )
         return operations.review_draft(draft.pk, actor=self.admin, revision=draft.revision)[0]
 
-    def parallel(self, actions):
+    def parallel(self, actions, *, rejected_error=ValidationError):
         barrier = Barrier(len(actions))
 
         def run(action):
@@ -58,7 +58,7 @@ class OperationalConcurrencyTests(TransactionTestCase):
                 try:
                     action(actor)
                     return "ok"
-                except ValidationError:
+                except rejected_error:
                     return "rejected"
             finally:
                 close_old_connections()
@@ -71,6 +71,39 @@ class OperationalConcurrencyTests(TransactionTestCase):
         return lambda actor: confirm_movement(
             draft.pk, actor=actor, review_token=draft.review_token, report_requested=False
         )
+
+    def assert_catalogue_collision(self, second_reference_id):
+        confirmed = [self.confirm_action(self.reviewed("entry", refs=[ref]))(self.admin) for ref in (self.ref, self.second)]
+        retained = Reference.objects.order_by("pk").values_list("pk", "code", "current_stock")
+        identities = list(retained)
+        historical_lines = [
+            movement.lines.values_list("pk", "reference_id", "reference_name", "quantity", "stock_after")
+            for movement in confirmed
+        ]
+        before = [list(lines) for lines in historical_lines]
+
+        def save(actor, name, reference_id):
+            return catalog.save_reference(
+                actor=actor, data={"name": name, "location": self.location}, reference_id=reference_id,
+            )
+
+        results = self.parallel([
+            lambda actor: save(actor, "Colisão sintética", self.ref.pk),
+            lambda actor: save(actor, "  COLISÃO   SINTÉTICA ", second_reference_id),
+        ], rejected_error=catalog.DuplicateReferenceError)
+        self.assertCountEqual(results, ["ok", "rejected"])
+        match, = catalog.matching_references("colisão sintética")
+        self.assertEqual(list(retained.filter(pk__in=[self.ref.pk, self.second.pk])), identities)
+        self.assertEqual([list(lines.all()) for lines in historical_lines], before)
+        self.assertEqual(Movement.objects.filter(status="confirmed").count(), 2)
+        self.assertEqual(Reference.objects.count(), 3 if match.pk not in (self.ref.pk, self.second.pk) else 2)
+        self.assertEqual(AuditEvent.objects.filter(action__in=["reference.created", "reference.updated"]).count(), 1)
+
+    def test_concurrent_catalogue_renames_cannot_introduce_same_designation(self):
+        self.assert_catalogue_collision(self.second.pk)
+
+    def test_concurrent_catalogue_creation_and_rename_cannot_introduce_same_designation(self):
+        self.assert_catalogue_collision(None)
 
     def test_two_reviewed_exits_cannot_oversell_multiple_references(self):
         drafts = [self.reviewed(refs=[self.ref, self.second]) for _ in range(2)]

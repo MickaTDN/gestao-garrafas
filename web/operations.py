@@ -5,7 +5,7 @@ from urllib.parse import urlencode
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.core import signing
-from django.core.exceptions import ValidationError
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.paginator import Paginator
 from django.db import transaction
 from django.shortcuts import get_object_or_404, redirect, render
@@ -14,7 +14,7 @@ from django.utils import timezone
 from django.views.decorators.debug import sensitive_post_parameters
 from django.views.decorators.http import require_GET, require_http_methods
 
-from accounts.permissions import require_access, require_operation, visible_movements
+from accounts.permissions import capabilities, require_access, require_operation, visible_movements
 from inventory import catalog, operations
 from inventory.models import Movement, Person, Reference
 from inventory.ordering import inventory_order
@@ -55,7 +55,17 @@ def _expired(movement):
     )
 
 
-def _catalogue(request, *, active_only=True, name_only=False, for_counts=False):
+def _require_entry_draft_visibility(request, movement):
+    if (
+        movement.kind == "entry"
+        and "catalog_manage" not in capabilities(request.user)
+        and movement.lines.filter(reference__active=False).exists()
+    ):
+        raise PermissionDenied("Cancele o rascunho ou contacte um administrador para o rever.")
+
+
+def _catalogue(request, kind, *, for_counts=False):
+    name_only = kind != "inventory"
     search = (
         {"q": request.POST.get("search_q", request.GET.get("q", ""))}
         if request.method == "POST" and not for_counts
@@ -67,7 +77,8 @@ def _catalogue(request, *, active_only=True, name_only=False, for_counts=False):
         else InventorySearchForm({**request.GET.dict(), "q": search.get("q", "")})
     )
     refs = Reference.objects.select_related("location", "sector").order_by("name", "pk")
-    if active_only:
+    # Full inventory counts are restricted to their existing lines by the caller.
+    if not for_counts and (kind != "entry" or "catalog_manage" not in capabilities(request.user)):
         refs = refs.filter(active=True)
     if form.is_valid():
         data = form.cleaned_data
@@ -183,9 +194,7 @@ def _new_movement(request, kind):
         scope_form.fields.pop("reason")
         scope_form.fields["inventory_scope"].widget.attrs["form"] = "operation-form"
     formset = LineFormSet(request.POST if request.method == "POST" else None, initial=[])
-    filter_form, refs = _catalogue(
-        request, active_only=kind != "entry", name_only=kind != "inventory"
-    )
+    filter_form, refs = _catalogue(request, kind)
     refs_page = Paginator(refs, 20).get_page(request.GET.get("ref_page"))
     if request.method == "GET" and request.GET.get("partial") == "references":
         return _search_results(request, movement, refs_page, filter_form)
@@ -351,10 +360,11 @@ def edit(request, pk):
     if movement.kind == "inventory":
         line_query = inventory_order(line_query, "reference__")
         if movement.inventory_scope == "full":
-            _, filtered_refs = _catalogue(request, active_only=False, for_counts=True)
+            _, filtered_refs = _catalogue(request, movement.kind, for_counts=True)
             line_query = line_query.filter(reference__in=filtered_refs)
     lines_page = Paginator(line_query, 30).get_page(request.GET.get("page"))
     lines = list(lines_page.object_list)
+    _require_entry_draft_visibility(request, movement)
     header = HeaderForm(
         request.POST if request.method == "POST" else None,
         initial={
@@ -378,9 +388,7 @@ def edit(request, pk):
         initial=_initial(movement, lines),
         form_kwargs={"inventory": movement.kind == "inventory"},
     )
-    filter_form, refs = _catalogue(
-        request, active_only=movement.kind != "entry", name_only=movement.kind != "inventory"
-    )
+    filter_form, refs = _catalogue(request, movement.kind)
     if movement.kind != "inventory":
         refs = refs.exclude(pk__in=movement.lines.values_list("reference_id", flat=True))
     if movement.correction_of_id:
@@ -487,6 +495,7 @@ def edit(request, pk):
                 return redirect(_inventory_edit_url(request, movement, page=lines_page.number))
             return redirect(request.get_full_path())
         except (ValidationError, ValueError) as error:
+            _require_entry_draft_visibility(request, movement)
             _errors(
                 header,
                 error
@@ -549,6 +558,10 @@ def review(request, pk):
     if not movement.review_token:
         messages.error(request, "Guarde e reveja o rascunho antes de confirmar.")
         return redirect("web:operation-edit", pk=pk)
+    lines = list(movement.lines.select_related(
+        "reference", "target_location", "target_sector"
+    ).order_by("reference__name", "pk"))
+    _require_entry_draft_visibility(request, movement)
     form = ReviewForm(
         request.POST if request.method == "POST" else None, initial={"token": movement.review_token}
     )
@@ -572,6 +585,7 @@ def review(request, pk):
                 signature_data=form.cleaned_data.get("signature_data"),
             )
         except ValidationError as error:
+            _require_entry_draft_visibility(request, movement)
             _errors(form, error)
         else:
             messages.success(
@@ -587,9 +601,7 @@ def review(request, pk):
     # Show exactly what was reviewed, not silently refreshed quantities.
     plans = []
     stale_review = False
-    for line in movement.lines.select_related(
-        "reference", "target_location", "target_sector"
-    ).order_by("reference__name", "pk"):
+    for line in lines:
         snapshot = movement.review_snapshot.get(str(line.reference_id), {})
         changed = snapshot != reference_state(line.reference)
         stale_review = stale_review or changed
@@ -662,8 +674,6 @@ def cancel(request, pk):
 def new_reference(request, pk):
     movement = _own(request, pk)
     if movement.kind != "entry":
-        from django.core.exceptions import PermissionDenied
-
         raise PermissionDenied
     identity = request.GET.get("proposal_id", "")
     prior = next(
@@ -816,8 +826,6 @@ def detail(request, pk):
 def reactivate(request, pk, reference_pk):
     movement = _own(request, pk)
     if movement.kind != "entry":
-        from django.core.exceptions import PermissionDenied
-
         raise PermissionDenied
     reference = get_object_or_404(Reference.objects.select_related("location"), pk=reference_pk)
     error = None

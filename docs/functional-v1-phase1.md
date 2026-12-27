@@ -12,6 +12,11 @@ O painel dá prioridade aos alertas de stock zero e depois à maior insuficiênc
 O acesso à lista completa abre o filtro **Stock baixo**. Um mínimo configurado
 gera um alerta enquanto o saldo for igual ou inferior ao mínimo.
 
+Nas Entradas, a pesquisa só inclui referências inativas para perfis com gestão
+de catálogo. Se uma referência de um rascunho ficar inativa, os restantes perfis
+podem cancelar o rascunho sem expor os dados da referência. Os movimentos
+confirmados continuam disponíveis de acordo com as permissões de histórico.
+
 O Stock abre com referências ativas, incluindo as de saldo zero. É possível
 combinar texto, localização, setor, estado da referência, estado do stock e
 ordenação. O total de referências e garrafas considera todas as páginas. Com
@@ -32,7 +37,7 @@ A capacidade de exportação deve acompanhar a permissão de consultar os dados.
 | Referências ativas e inativas | Gestão de catálogo. |
 | Localizações e setores | Gestão de localizações. A pesquisa por referência obedece à sua visibilidade. |
 | Histórico e transferências de movimentos | Histórico integral ou movimentos confirmados que o perfil pode consultar. |
-| Transferências sem movimento associado | Gestão de catálogo e de localizações. |
+| Transferências sem movimento associado | Histórico integral e gestão de catálogo e de localizações. |
 | Exportação integral assinada para Android | Consulta de stock e histórico integral, porque o formato assinado inclui os recibos de entradas de toda a janela. |
 
 O formato do Excel integral e o contrato assinado para Android mantêm-se. O

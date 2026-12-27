@@ -28,8 +28,8 @@ DATASETS = {
 }
 
 
-def _catalogue_transfers_allowed(allowed):
-    return {"catalog_manage", "locations_manage"} <= allowed
+def _standalone_transfers_allowed(allowed):
+    return {"history_all", "catalog_manage", "locations_manage"} <= allowed
 
 
 def _allowed_datasets(allowed):
@@ -40,7 +40,7 @@ def _allowed_datasets(allowed):
             ("references", "catalog_manage" in allowed),
             ("locations", "locations_manage" in allowed),
             ("history", bool(allowed & HISTORY_CAPABILITIES)),
-            ("transfers", bool(allowed & HISTORY_CAPABILITIES) or _catalogue_transfers_allowed(allowed)),
+            ("transfers", bool(allowed & HISTORY_CAPABILITIES)),
         )
         if permitted
     }
@@ -289,7 +289,7 @@ def export_rows(data, *, allowed, movements):
             ]
     else:
         visible = Q(movement__in=movements)
-        if _catalogue_transfers_allowed(allowed):
+        if _standalone_transfers_allowed(allowed):
             visible |= Q(movement__isnull=True)
         changes = _reference_filter(
             LocationChange.objects.filter(visible)

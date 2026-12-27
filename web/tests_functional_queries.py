@@ -135,6 +135,55 @@ class FunctionalQueriesTests(TestCase):
         self.client.force_login(self.admin)
         self.assertEqual([row[3] for row in rows(self.request_export("transfers"))[1:]], [own.pk, other.pk, None])
 
+    def test_standalone_transfers_require_integral_history_even_with_catalogue_and_locations(self):
+        catalogue = ["catalog_manage", "locations_manage"]
+        actor = self.custom("standalone-transfers", ["export", "history_all", "inventory", *catalogue])
+        own = confirmed_operation(actor, self.active, kind="inventory", units=12, location=self.other_location)
+        other = confirmed_operation(self.admin, self.active, kind="inventory", units=12, location=self.location)
+        LocationChange.objects.create(
+            reference=self.inactive, changed_by=self.admin, location_before=self.location,
+            location_after=self.other_location, reason="Motivo sintético reservado.",
+        )
+        self.client.force_login(actor)
+        filters = {"q": self.inactive.code, "location": self.location.pk, "scope": "all", "movement": "null"}
+        allowed = rows(self.request_export("transfers", **filters))
+        self.assertEqual(len(allowed), 2)
+        self.assertEqual(allowed[1][1:4], (self.admin.username, self.inactive.code, None))
+        self.assertEqual(allowed[1][8], "Motivo sintético reservado.")
+        self.assertTrue(allowed[1][0])
+
+        profile = actor.access_profile
+        profile.capabilities = ["export", *catalogue]
+        profile.save(update_fields=["capabilities"])
+        self.assertEqual(self.request_export("transfers", **filters).status_code, 403)
+        form = self.client.get(reverse("web:export")).context["form"]
+        self.assertNotIn("transfers", dict(form.fields["dataset"].choices))
+        mixed = self.client.get(reverse("web:export") + "?dataset=transfers&dataset=locations")
+        self.assertEqual(mixed.status_code, 403)
+
+        profile.capabilities.append("inventory")
+        profile.save(update_fields=["capabilities"])
+        self.assertEqual(rows(self.request_export("transfers", **filters)), allowed[:1])
+        scoped = rows(self.request_export("transfers", actor=self.admin.pk, scope="all", state="active"))
+        self.assertEqual([row[3] for row in scoped[1:]], [own.pk])
+        self.assertNotIn(other.pk, [row[3] for row in scoped[1:]])
+
+        profile.capabilities = ["history_all", *catalogue]
+        profile.save(update_fields=["capabilities"])
+        self.assertEqual(self.request_export("transfers", **filters).status_code, 403)
+
+    def test_reference_history_button_follows_the_endpoint_permission(self):
+        actor = self.custom("detail-without-history", ["stock_view"])
+        self.client.force_login(actor)
+        detail = reverse("web:reference-detail", args=[self.active.pk])
+        history = reverse("web:history") + f"?q={self.active.code}"
+        self.assertNotContains(self.client.get(detail), "Consultar histórico")
+        self.assertEqual(self.client.get(history).status_code, 403)
+        for actor in (self.custom("detail-with-own-history", ["stock_view", "entry"]), self.viewer):
+            self.client.force_login(actor)
+            self.assertContains(self.client.get(detail), f'href="{history}">Consultar histórico')
+            self.assertEqual(self.client.get(history).status_code, 200)
+
     def test_inactive_lookup_is_denied_on_list_and_download_even_with_repeated_state(self):
         self.client.force_login(self.viewer)
         for endpoint in ("stock", "stock-export"):
