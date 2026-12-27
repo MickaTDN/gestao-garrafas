@@ -1,27 +1,65 @@
 {% extends 'base.html' %}
 {% block title %}Início · Gestão Vertente Aveludada{% endblock %}
 {% block content %}
-<div class="intro"><div><div class="eyebrow">GESTÃO DE STOCK</div><h1>Painel principal</h1><p class="muted intro-description">Uma visão rápida do stock e das localizações físicas.</p></div></div>
-{% if access.stock_view %}<div class="grid three">
-  <div class="card kpi"><small>Garrafas em stock</small><div class="value">{{ total_stock|floatformat:'0g' }}</div><small>Saldo atual na base de dados</small></div>
-  <div class="card kpi"><small>Referências ativas</small><div class="value">{{ reference_count|floatformat:'0g' }}</div><small>Referências disponíveis</small></div>
-  <div class="card kpi"><small>Alertas de stock baixo</small><div class="value">{{ alert_count|floatformat:'0g' }}</div><small>Apenas alertas ativados</small></div>
-</div>{% endif %}
-<div class="action-grid">
-  {% if access.stock_view %}<a class="action" href="{% url 'web:stock' %}"><div class="sym" aria-hidden="true">▦</div><strong>Consultar stock</strong><span>Pesquisar garrafas</span></a>{% endif %}
-  {% if access.entry %}
-  <a class="action" href="{% url 'web:entry' %}"><div class="sym" aria-hidden="true">↘</div><strong>Entradas</strong><span>Preparar movimento e conferir</span></a>
-  {% endif %}{% if access.exit %}<a class="action" href="{% url 'web:exit' %}"><div class="sym" aria-hidden="true">↗</div><strong>Saídas</strong><span>Preparar movimento e conferir</span></a>
-  {% endif %}{% if access.inventory %}<a class="action" href="{% url 'web:inventory' %}"><div class="sym" aria-hidden="true">☷</div><strong>Inventário físico</strong><span>Preparar movimento e conferir</span></a>
-  {% endif %}
-</div>
-{% if access.stock_view %}<div class="grid">
-  <div class="card"><div class="cardtitle"><h2>Alertas de stock</h2></div>
-    {% for reference in alerts %}<p class="lined"><a href="{% url 'web:reference-detail' reference.pk %}">{{ reference.name }}</a> · {{ reference.current_stock }} un.</p>{% empty %}<p class="muted">Sem alertas ativos em situação de stock baixo.</p>{% endfor %}
+<div class="intro"><h1>Painel principal</h1></div>
+{% if access.stock_view %}
+<form action="{% url 'web:stock' %}" method="get" class="toolbar filter-form" aria-label="Pesquisa rápida">
+  <div class="search">
+    <label for="quick-stock-search">Pesquisar referência</label>
+    <input id="quick-stock-search" name="q" type="search" maxlength="200" placeholder="Designação, ano ou código">
   </div>
-</div>{% endif %}
-<div class="card more-areas"><div class="cardtitle"><h2>Outras áreas</h2></div><div class="row wrapping">
-  {% if access.history %}<a class="btn secondary small" href="{% url 'web:history' %}">Histórico</a>{% endif %}{% if access.reports_view %}<a class="btn secondary small" href="{% url 'web:reports' %}">Relatórios</a>{% endif %}{% if access.signed_stock_export %}<a class="btn secondary small" href="{% url 'web:vertente-export' %}">Exportar Stock</a>{% endif %}{% if access.admin %}<a class="btn secondary small" href="{% url 'web:settings' %}">Definições</a>{% endif %}
-</div></div>
-{% if not reference_count %}<p class="footer-note">Ainda não existem referências nesta base de dados. A importação do Excel será realizada depois da reconciliação dos saldos e do histórico.</p>{% endif %}
+  <button class="btn" type="submit">Pesquisar</button>
+</form>
+<div class="grid three">
+  <div class="card kpi"><small>Garrafas em stock</small><div class="value">{{ total_stock|floatformat:'0g' }}</div></div>
+  <div class="card kpi"><small>Referências ativas</small><div class="value">{{ reference_count|floatformat:'0g' }}</div></div>
+  <div class="card kpi"><small>Alertas de stock baixo</small><div class="value">{{ alert_count|floatformat:'0g' }}</div></div>
+</div>
+{% if not reference_count %}<p class="footer-note">Ainda não existem referências ativas.</p>{% endif %}
+{% endif %}
+
+<nav class="toolbar wrapping more-areas" aria-label="Ações rápidas">
+  {% if access.stock_view %}<a class="btn secondary" href="{% url 'web:stock' %}">Consultar stock</a>{% endif %}
+  {% if access.entry %}<a class="btn secondary" href="{% url 'web:entry' %}">Nova entrada</a>{% endif %}
+  {% if access.exit %}<a class="btn secondary" href="{% url 'web:exit' %}">Nova saída</a>{% endif %}
+  {% if access.inventory %}<a class="btn secondary" href="{% url 'web:inventory' %}">Inventário</a>{% endif %}
+  {% if access.operations %}<a class="btn secondary" href="{% url 'web:drafts' %}">Os meus rascunhos</a>{% endif %}
+</nav>
+
+{% if confirmed_counts %}
+<section class="card stack more-areas" aria-labelledby="confirmed-today">
+  <h2 id="confirmed-today">Operações confirmadas hoje</h2>
+  {% if confirmed_counts.entry != None %}<p>Entradas confirmadas <strong>{{ confirmed_counts.entry|floatformat:'0g' }}</strong></p>{% endif %}
+  {% if confirmed_counts.exit != None %}<p>Saídas confirmadas <strong>{{ confirmed_counts.exit|floatformat:'0g' }}</strong></p>{% endif %}
+</section>
+{% endif %}
+{% if pending_counts %}
+<section class="card stack more-areas" aria-labelledby="external-pending">
+  <h2 id="external-pending">Propostas de Fábio e Daniel a validar</h2>
+  <div class="row wrapping">
+    <a class="btn secondary" href="{% url 'web:pending-entries' %}">Entradas pendentes <strong>{{ pending_counts.entry|floatformat:'0g' }}</strong></a>
+    <a class="btn secondary" href="{% url 'web:pending-exits' %}">Saídas pendentes <strong>{{ pending_counts.exit|floatformat:'0g' }}</strong></a>
+  </div>
+</section>
+{% endif %}
+
+{% if access.stock_view %}
+<section class="card more-areas" aria-labelledby="stock-alerts">
+  <div class="cardtitle wrapping"><h2 id="stock-alerts">Alertas de stock</h2>
+    <a href="{% url 'web:stock' %}?availability=low">Ver todos os alertas</a>
+  </div>
+  {% for reference in alerts %}
+  <div class="lined row between wrapping">
+    <div><a href="{% url 'web:reference-detail' reference.pk %}"><strong>{{ reference.name }}</strong></a>
+      <p class="muted">{{ reference.location.name }} · {{ reference.sector.name|default:'Setor por definir' }}</p>
+    </div>
+    <div class="row wrapping">
+      <span>{{ reference.current_stock|floatformat:'0g' }} garrafas · Mín. {{ reference.minimum|floatformat:'0g' }}</span>
+      {% if not reference.current_stock %}<span class="chip warn">Stock zero</span>
+      {% elif reference.shortfall %}<span class="chip warn">Faltam {{ reference.shortfall|floatformat:'0g' }}</span>{% endif %}
+    </div>
+  </div>
+  {% empty %}<p class="muted">Sem alertas ativos em situação de stock baixo.</p>{% endfor %}
+</section>
+{% endif %}
 {% endblock %}
