@@ -6,7 +6,7 @@ from django import forms
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 from django.db.models import Q
-from django.http import HttpResponse
+from django.http import HttpResponse, HttpResponseBadRequest
 from django.shortcuts import render
 from django.views.decorators.http import require_GET
 from openpyxl import Workbook
@@ -16,7 +16,7 @@ from accounts.permissions import HISTORY_CAPABILITIES, capabilities
 from inventory.models import AuditEvent, Location, LocationChange, MovementLine, Reference, Sector
 
 from .catalog_forms import StyledFieldsMixin
-from .queries import confirmed_movements
+from .queries import confirmed_movements, stock_selection
 from .views import permission_required
 
 DATASETS = {
@@ -141,6 +141,33 @@ def _reference_filter(query, data, prefix=""):
     return query
 
 
+def reference_rows(references):
+    yield [
+        "Código",
+        "Designação",
+        "Estado",
+        "Localização atual",
+        "Setor atual",
+        "Garrafas por caixa",
+        "Stock (garrafas)",
+        "Caixas completas",
+        "Garrafas soltas",
+        "Alerta mínimo (vazio = desligado)",
+    ]
+    for ref in references.iterator():
+        yield [
+            ref.code,
+            ref.name,
+            "Ativa" if ref.active else "Inativa",
+            ref.location.name,
+            ref.sector.name if ref.sector else None,
+            ref.box_capacity,
+            ref.current_stock,
+            *equivalent(ref.current_stock, ref.box_capacity),
+            ref.minimum,
+        ]
+
+
 def export_rows(data, *, allowed, movements):
     kind = data["dataset"]
     if kind in ("stock", "references"):
@@ -153,30 +180,7 @@ def export_rows(data, *, allowed, movements):
             refs = refs.filter(location=data["location"])
         if data["sector"]:
             refs = refs.filter(sector=data["sector"])
-        yield [
-            "Código",
-            "Designação",
-            "Estado",
-            "Localização atual",
-            "Setor atual",
-            "Garrafas por caixa",
-            "Stock (garrafas)",
-            "Caixas completas",
-            "Garrafas soltas",
-            "Alerta mínimo (vazio = desligado)",
-        ]
-        for ref in refs.iterator():
-            yield [
-                ref.code,
-                ref.name,
-                "Ativa" if ref.active else "Inativa",
-                ref.location.name,
-                ref.sector.name if ref.sector else None,
-                ref.box_capacity,
-                ref.current_stock,
-                *equivalent(ref.current_stock, ref.box_capacity),
-                ref.minimum,
-            ]
+        yield from reference_rows(refs)
     elif kind == "locations":
         sectors = Sector.objects.select_related("location").order_by("location_id", "pk")
         locations = Location.objects.all()
@@ -345,6 +349,35 @@ def build_workbook(rows):
     return output.getvalue()
 
 
+def _download(actor, dataset, rows, *, filtered=False):
+    payload = build_workbook(rows)
+    AuditEvent.objects.create(
+        actor=actor,
+        action="export.created",
+        details={"dataset": dataset, **({"scope": "filtered"} if filtered else {})},
+    )
+    response = HttpResponse(
+        payload,
+        content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+    suffix = "-filtrado" if filtered else ""
+    response["Content-Disposition"] = f'attachment; filename="gestao-garrafas-{dataset}{suffix}.xlsx"'
+    return response
+
+
+@require_GET
+@transaction.atomic
+@permission_required("export")
+def stock_export(request):
+    form, references = stock_selection(request.user, request.GET)
+    if not form.is_valid():
+        return HttpResponseBadRequest("Corrija os filtros da consulta de stock antes de exportar.")
+    try:
+        return _download(request.user, "stock", reference_rows(references), filtered=True)
+    except ValidationError as error:
+        return HttpResponseBadRequest(" ".join(error.messages))
+
+
 @require_GET
 @transaction.atomic
 @permission_required("export")
@@ -360,23 +393,12 @@ def export(request):
     form = ExportForm(request.GET or None, allowed=allowed, datasets=datasets, movements=movements)
     if request.GET and form.is_valid():
         try:
-            payload = build_workbook(export_rows(form.cleaned_data, allowed=allowed, movements=movements))
+            return _download(
+                request.user, form.cleaned_data["dataset"],
+                export_rows(form.cleaned_data, allowed=allowed, movements=movements),
+            )
         except ValidationError as error:
             form.add_error(None, error)
-        else:
-            AuditEvent.objects.create(
-                actor=request.user,
-                action="export.created",
-                details={"dataset": form.cleaned_data["dataset"]},
-            )
-            response = HttpResponse(
-                payload,
-                content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            )
-            response["Content-Disposition"] = (
-                f'attachment; filename="gestao-garrafas-{form.cleaned_data["dataset"]}.xlsx"'
-            )
-            return response
     return render(
         request,
         "web/export.html",

@@ -4,7 +4,8 @@ from django.conf import settings as django_settings
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import PermissionDenied
 from django.core.paginator import Paginator
-from django.db.models import Count, F, Prefetch, Q, Sum
+from django.db.models import Case, Count, F, Prefetch, Q, Sum, Value, When
+from django.db.models.functions import Lower
 from django.shortcuts import get_object_or_404, render
 from django.views.decorators.http import require_GET
 
@@ -18,8 +19,7 @@ from inventory.models import Document, Reference
 from inventory.reporting import can_regenerate, issued_filter, with_file_status
 
 from .forms import HistoryFilterForm
-from .operation_forms import OperationSearchForm
-from .queries import confirmed_movements
+from .queries import confirmed_movements, confirmed_today, low_stock, stock_selection
 
 
 def administrator_required(view):
@@ -55,6 +55,7 @@ def permission_required(capability):
 def _page(request, queryset, size=40):
     params = request.GET.copy()
     params.pop("page", None)
+    params.pop("partial", None)
     return {
         "page_obj": Paginator(queryset, size).get_page(request.GET.get("page")),
         "query_string": params.urlencode(),
@@ -64,6 +65,8 @@ def _page(request, queryset, size=40):
 @login_required
 @require_GET
 def home(request):
+    from .sheet_review import pending_for_review
+
     allowed = capabilities(request.user)
     if not allowed:
         raise PermissionDenied("O seu perfil não tem acesso à aplicação.")
@@ -73,7 +76,18 @@ def home(request):
         else Reference.objects.none()
     )
     totals = references.aggregate(total_stock=Sum("current_stock"), reference_count=Count("pk"))
-    alerts = references.filter(minimum__isnull=False, current_stock__lte=F("minimum"))
+    alerts = low_stock(references)
+    daily = {
+        kind: Count("pk", filter=Q(kind=kind))
+        for kind in ("entry", "exit") if {"history_all", kind} & allowed
+    }
+    counts = confirmed_today(request.user).aggregate(**daily) if daily else {}
+    pending = None
+    if "admin" in allowed:
+        pending = pending_for_review().aggregate(
+            entry=Count("pk", filter=Q(payload__kind="entry")),
+            exit=Count("pk", filter=Q(payload__kind="exit")),
+        )
     return render(
         request,
         "web/home.html",
@@ -82,7 +96,14 @@ def home(request):
             "total_stock": totals["total_stock"] or 0,
             "reference_count": totals["reference_count"],
             "alert_count": alerts.count(),
-            "alerts": alerts.order_by("name")[:5],
+            "alerts": alerts.select_related("location", "sector")
+            .annotate(shortfall=F("minimum") - F("current_stock"))
+            .order_by(
+                Case(When(current_stock=0, then=Value(0)), default=Value(1)),
+                "-shortfall", Lower("name"), "pk",
+            )[:5],
+            "confirmed_counts": counts,
+            "pending_counts": pending,
         },
     )
 
@@ -90,28 +111,16 @@ def home(request):
 @login_required
 @require_GET
 def stock(request):
-    require_access(request.user, "stock_view")
-    form = OperationSearchForm(request.GET)
-    inactive = request.GET.get("state") == "inactive"
-    if inactive:
-        require_access(request.user, "catalog_manage")
-    references = (
-        Reference.objects.filter(active=not inactive)
-        .select_related("location", "sector")
-        .order_by("name", "pk")
-    )
+    form, references = stock_selection(request.user, request.GET)
     valid = form.is_valid()
-    if valid and form.cleaned_data["q"]:
-        references = references.filter(name__icontains=form.cleaned_data["q"])
-    elif not valid:
-        references = references.none()
     return render(
         request,
         "web/stock_results.html" if request.GET.get("partial") == "stock" else "web/stock.html",
         {
             "section": "stock",
             "form": form,
-            "inactive": inactive,
+            "total_bottles": references.aggregate(total=Sum("current_stock", default=0))["total"],
+            "export_available": valid,
             **_page(request, references),
         },
         status=200 if valid else 400,

@@ -2,6 +2,8 @@ from django import forms
 
 from inventory.models import Location, Sector
 
+from .catalog_forms import SectorSelect
+
 
 class StockFilterForm(forms.Form):
     q = forms.CharField(required=False, max_length=200, label="Designação ou código")
@@ -24,6 +26,33 @@ class StockFilterForm(forms.Form):
         if location and sector and sector.location_id != location.pk:
             self.add_error("sector", "O setor não pertence à localização escolhida.")
         return data
+
+
+class StockListForm(StockFilterForm):
+    q = forms.CharField(required=False, max_length=200, label="Designação, ano ou código")
+    state = forms.ChoiceField(required=False, label="Estado da referência")
+    availability = forms.ChoiceField(
+        required=False,
+        label="Estado do stock",
+        choices=[("", "Todos"), ("with", "Com stock"), ("without", "Sem stock"), ("low", "Stock baixo")],
+    )
+    sort = forms.ChoiceField(
+        required=False,
+        label="Ordenação",
+        choices=[("", "A–Z"), ("location", "Localização e setor"), ("quantity", "Mais garrafas primeiro")],
+    )
+
+    def __init__(self, *args, include_inactive, **kwargs):
+        super().__init__(*args, **kwargs)
+        states = [("active", "Ativas")]
+        sector = self.fields["sector"]
+        sector.widget = SectorSelect()
+        sector.queryset = sector.queryset
+        if include_inactive:
+            states += [("inactive", "Inativas"), ("all", "Ativas e inativas")]
+            self.fields["location"].queryset = Location.objects.order_by("name")
+            sector.queryset = Sector.objects.select_related("location").order_by("location__name", "name")
+        self.fields["state"].choices = states
 
 
 class HistoryFilterForm(forms.Form):
