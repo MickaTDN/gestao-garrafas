@@ -8,12 +8,18 @@ from django.db.models import Count, F, Prefetch, Q, Sum
 from django.shortcuts import get_object_or_404, render
 from django.views.decorators.http import require_GET
 
-from accounts.permissions import capabilities, require_access, require_operation, visible_movements
-from inventory.models import Document, Movement, Reference
+from accounts.permissions import (
+    HISTORY_CAPABILITIES,
+    capabilities,
+    require_access,
+    require_operation,
+)
+from inventory.models import Document, Reference
 from inventory.reporting import can_regenerate, issued_filter, with_file_status
 
 from .forms import HistoryFilterForm
 from .operation_forms import OperationSearchForm
+from .queries import confirmed_movements
 
 
 def administrator_required(view):
@@ -116,10 +122,10 @@ def stock(request):
 @require_GET
 def reference_detail(request, pk):
     require_access(request.user, "stock_view")
-    reference = get_object_or_404(
-        Reference.objects.select_related("location", "sector").prefetch_related("opening_balances"),
-        pk=pk,
-    )
+    references = Reference.objects.select_related("location", "sector").prefetch_related("opening_balances")
+    if "catalog_manage" not in capabilities(request.user):
+        references = references.filter(active=True)
+    reference = get_object_or_404(references, pk=pk)
     return render(
         request, "web/reference_detail.html", {"section": "stock", "reference": reference}
     )
@@ -130,7 +136,7 @@ def reference_detail(request, pk):
 def history(request):
     form = HistoryFilterForm(request.GET)
     movements = (
-        Movement.objects.filter(status="confirmed")
+        confirmed_movements(request.user)
         .select_related("person", "created_by", "confirmed_by", "correction_of")
         .prefetch_related(
             "lines__sources",
@@ -146,9 +152,8 @@ def history(request):
         )
         .order_by("-date", "-pk")
     )
-    if not (capabilities(request.user) & {"history_all", "entry", "exit", "inventory"}):
+    if not (capabilities(request.user) & HISTORY_CAPABILITIES):
         raise PermissionDenied("O seu perfil não permite consultar movimentos.")
-    movements = visible_movements(request.user, movements)
     valid = form.is_valid()
     if valid:
         query = form.cleaned_data

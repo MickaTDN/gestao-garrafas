@@ -9,7 +9,7 @@ from django.core.exceptions import ValidationError
 from django.db import connection, transaction
 from django.utils import timezone
 
-from accounts.permissions import require_access
+from accounts.permissions import require_signed_stock_export
 from inventory.models import AuditEvent, MovementLine, Reference
 
 from .models import ExportSource
@@ -103,7 +103,7 @@ def export_snapshot(*, actor, days=WINDOW_DAYS):
         # SAME existing authorization lock held by all transactional writes,
         # catalogue edits and permission changes: no half-confirmed stock/receipts,
         # no uncommitted earlier receipt hidden behind the exported coverage end.
-        require_access(actor, "export")
+        require_signed_stock_export(actor)
         key = read_key(settings.VERTENTE_SIGNING_KEY_FILE)
         source = _source()
         now = timezone.now()

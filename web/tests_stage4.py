@@ -150,6 +150,7 @@ class DeliveryTests(TestCase):
         self.assertEqual(rows[1][5:9], (6, 20, 3, 2))
 
     def test_reference_export_includes_inactive_unknown_capacity_not_zero(self):
+        self.client.force_login(self.admin)
         rows, _ = self.workbook(dataset="references")
         self.assertEqual(len(rows), 3)
         self.assertEqual(rows[2][2], "Inativa")
@@ -158,6 +159,7 @@ class DeliveryTests(TestCase):
         self.assertEqual(rows[2][7:9], (None, None))
 
     def test_export_filters_code_location_sector_and_state(self):
+        self.client.force_login(self.admin)
         rows, _ = self.workbook(
             dataset="references",
             q="DEL-2",
@@ -171,6 +173,7 @@ class DeliveryTests(TestCase):
         self.assertEqual(len(rows), 1)
 
     def test_location_export_includes_sectors_and_empty_locations(self):
+        self.client.force_login(self.admin)
         rows, _ = self.workbook(dataset="locations", location=self.destination.pk)
         self.assertEqual(rows[1][:3], (self.destination.name, True, self.sector.name))
         rows, _ = self.workbook(dataset="locations", location=self.location.pk)
@@ -213,6 +216,7 @@ class DeliveryTests(TestCase):
         self.assertTrue(all(cell.data_type != "f" for row in book["Dados"] for cell in row))
 
     def test_invalid_filters_rejected_and_no_secrets_in_exports(self):
+        self.client.force_login(self.admin)
         for filters in (
             {"dataset": "stock", "state": "inactive"},
             {"dataset": "stock", "start": "2026-01-01"},

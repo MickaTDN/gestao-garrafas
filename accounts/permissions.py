@@ -17,6 +17,9 @@ CAPABILITIES = {
     "export": "Exportar Stock",
 }
 SUBSTITUTE = ["stock_view", "entry", "exit", "reports_view"]
+OPERATION_CAPABILITIES = {"entry", "exit", "inventory"}
+HISTORY_CAPABILITIES = OPERATION_CAPABILITIES | {"history_all"}
+SIGNED_STOCK_CAPABILITIES = {"export", "stock_view", "history_all"}
 
 
 def authorization_lock():
@@ -54,12 +57,18 @@ def require_access(actor, capability):
         raise PermissionDenied("O seu perfil não permite esta ação.")
 
 
+def require_signed_stock_export(actor):
+    authorization_lock()
+    if not SIGNED_STOCK_CAPABILITIES <= capabilities(actor):
+        raise PermissionDenied("A exportação assinada exige acesso ao stock e ao histórico integral.")
+
+
 def require_operation(actor, kind=None):
     authorization_lock()
     allowed = capabilities(actor)
-    if kind not in ("entry", "exit", "inventory") and kind is not None:
+    if kind not in OPERATION_CAPABILITIES and kind is not None:
         raise PermissionDenied("Operação não autorizada.")
-    if not (allowed & {"entry", "exit", "inventory"}) or (kind and kind not in allowed):
+    if not (allowed & OPERATION_CAPABILITIES) or (kind and kind not in allowed):
         raise PermissionDenied("O seu perfil não permite esta operação.")
 
 
@@ -67,7 +76,7 @@ def visible_movements(actor, queryset):
     allowed = capabilities(actor)
     if "history_all" in allowed:
         return queryset
-    kinds = allowed & {"entry", "exit", "inventory"}
+    kinds = allowed & OPERATION_CAPABILITIES
     return queryset.filter(created_by_id=actor.pk, kind__in=kinds) if kinds else queryset.none()
 
 
@@ -77,7 +86,8 @@ def context(request):
         "access": {
             **{key: key in allowed for key in CAPABILITIES},
             "admin": "admin" in allowed,
-            "history": bool(allowed & {"history_all", "entry", "exit", "inventory"}),
-            "operations": bool(allowed & {"entry", "exit", "inventory"}),
+            "history": bool(allowed & HISTORY_CAPABILITIES),
+            "operations": bool(allowed & OPERATION_CAPABILITIES),
+            "signed_stock_export": SIGNED_STOCK_CAPABILITIES <= allowed,
         }
     }

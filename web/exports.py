@@ -3,7 +3,8 @@
 import io
 
 from django import forms
-from django.core.exceptions import ValidationError
+from django.core.exceptions import PermissionDenied, ValidationError
+from django.db import transaction
 from django.db.models import Q
 from django.http import HttpResponse
 from django.shortcuts import render
@@ -11,23 +12,42 @@ from django.views.decorators.http import require_GET
 from openpyxl import Workbook
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 
+from accounts.permissions import HISTORY_CAPABILITIES, capabilities
 from inventory.models import AuditEvent, Location, LocationChange, MovementLine, Reference, Sector
 
 from .catalog_forms import StyledFieldsMixin
+from .queries import confirmed_movements
 from .views import permission_required
+
+DATASETS = {
+    "stock": "Stock atual ativo",
+    "references": "Referências ativas e inativas",
+    "locations": "Localizações e setores",
+    "history": "Histórico confirmado e ajustes",
+    "transfers": "Transferências de localização e setor",
+}
+
+
+def _catalogue_transfers_allowed(allowed):
+    return {"catalog_manage", "locations_manage"} <= allowed
+
+
+def _allowed_datasets(allowed):
+    return {
+        key
+        for key, permitted in (
+            ("stock", "stock_view" in allowed),
+            ("references", "catalog_manage" in allowed),
+            ("locations", "locations_manage" in allowed),
+            ("history", bool(allowed & HISTORY_CAPABILITIES)),
+            ("transfers", bool(allowed & HISTORY_CAPABILITIES) or _catalogue_transfers_allowed(allowed)),
+        )
+        if permitted
+    }
 
 
 class ExportForm(StyledFieldsMixin, forms.Form):
-    dataset = forms.ChoiceField(
-        label="Dados a exportar",
-        choices=[
-            ("stock", "Stock atual ativo"),
-            ("references", "Referências ativas e inativas"),
-            ("locations", "Localizações e setores"),
-            ("history", "Histórico confirmado e ajustes"),
-            ("transfers", "Transferências de localização e setor"),
-        ],
-    )
+    dataset = forms.ChoiceField(label="Dados a exportar", choices=list(DATASETS.items()))
     q = forms.CharField(label="Referência: código ou designação", required=False, max_length=250)
     location = forms.ModelChoiceField(
         label="Localização", queryset=Location.objects.all(), required=False
@@ -45,8 +65,35 @@ class ExportForm(StyledFieldsMixin, forms.Form):
         required=False,
     )
 
+    def __init__(self, *args, allowed, datasets, movements, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.allowed = allowed
+        self.fields["dataset"].choices = [(key, label) for key, label in DATASETS.items() if key in datasets]
+        if "locations_manage" in allowed:
+            return
+        # A filter's choices must not disclose locations from somebody else's
+        # history. Retain the locations on the movements the actor can read.
+        used = (
+            Q(planned_lines__movement__in=movements)
+            | Q(changes_from__movement__in=movements)
+            | Q(changes_to__movement__in=movements)
+        )
+        if allowed & {"stock_view", "catalog_manage"}:
+            used |= Q(active=True)
+        if "catalog_manage" in allowed:
+            used |= Q(references__isnull=False)
+        self.fields["location"].queryset = Location.objects.filter(used).distinct()
+        self.fields["sector"].queryset = Sector.objects.filter(used).distinct()
+
     def clean(self):
         data = super().clean()
+        if data.get("dataset") in {"history", "transfers"} and data.get("state") and "catalog_manage" not in self.allowed:
+            raise PermissionDenied("O seu perfil não pode filtrar o histórico pelo estado atual da referência.")
+        if data.get("dataset") == "locations" and (data.get("q") or data.get("state")):
+            if not self.allowed & {"stock_view", "catalog_manage"} or (
+                data.get("state") == "inactive" and "catalog_manage" not in self.allowed
+            ):
+                raise PermissionDenied("O seu perfil não pode pesquisar essas referências.")
         if data.get("start") and data.get("end") and data["start"] > data["end"]:
             raise forms.ValidationError("O início do período deve ser anterior ao fim.")
         if (
@@ -94,7 +141,7 @@ def _reference_filter(query, data, prefix=""):
     return query
 
 
-def export_rows(data):
+def export_rows(data, *, allowed, movements):
     kind = data["dataset"]
     if kind in ("stock", "references"):
         refs = _reference_filter(
@@ -141,6 +188,8 @@ def export_rows(data):
             locations = locations.filter(pk=data["sector"].location_id)
         if data["q"] or data["state"]:
             refs = _reference_filter(Reference.objects.all(), data)
+            if "catalog_manage" not in allowed:
+                refs = refs.filter(active=True)
             locations = locations.filter(references__in=refs).distinct()
             sectors = sectors.filter(references__in=refs).distinct()
         yield ["Localização", "Localização ativa", "Setor", "Setor ativo"]
@@ -153,7 +202,7 @@ def export_rows(data):
                 yield [loc.name, loc.active, None, None]
     elif kind == "history":
         lines = _reference_filter(
-            MovementLine.objects.filter(movement__status="confirmed")
+            MovementLine.objects.filter(movement__in=movements)
             .select_related(
                 "movement__confirmed_by",
                 "movement__created_by",
@@ -235,10 +284,11 @@ def export_rows(data):
                 mov.source_column,
             ]
     else:
+        visible = Q(movement__in=movements)
+        if _catalogue_transfers_allowed(allowed):
+            visible |= Q(movement__isnull=True)
         changes = _reference_filter(
-            LocationChange.objects.filter(
-                Q(movement__status="confirmed") | Q(movement__isnull=True)
-            )
+            LocationChange.objects.filter(visible)
             .select_related("reference", "changed_by")
             .order_by("changed_at", "pk"),
             data,
@@ -283,10 +333,10 @@ def export_rows(data):
             ]
 
 
-def build_workbook(data):
+def build_workbook(rows):
     book = Workbook(write_only=True)
     sheet = book.create_sheet("Dados")
-    for index, row in enumerate(export_rows(data)):
+    for index, row in enumerate(rows):
         if index > 100000:
             raise ValidationError("A exportação excede 100 000 linhas. Restrinja os filtros.")
         sheet.append([text_cell(value) for value in row])
@@ -295,13 +345,22 @@ def build_workbook(data):
     return output.getvalue()
 
 
-@permission_required("export")
 @require_GET
+@transaction.atomic
+@permission_required("export")
 def export(request):
-    form = ExportForm(request.GET if request.GET else None)
+    allowed = capabilities(request.user)
+    datasets = _allowed_datasets(allowed)
+    requested = request.GET.getlist("dataset")
+    if not datasets or any(key in DATASETS and key not in datasets for key in requested):
+        raise PermissionDenied("O seu perfil não permite consultar estes dados.")
+    if len(requested) > 1:
+        return HttpResponse("Selecione apenas um conjunto de dados.", status=400)
+    movements = confirmed_movements(request.user)
+    form = ExportForm(request.GET or None, allowed=allowed, datasets=datasets, movements=movements)
     if request.GET and form.is_valid():
         try:
-            payload = build_workbook(form.cleaned_data)
+            payload = build_workbook(export_rows(form.cleaned_data, allowed=allowed, movements=movements))
         except ValidationError as error:
             form.add_error(None, error)
         else:

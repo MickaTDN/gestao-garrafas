@@ -120,12 +120,21 @@ class StageBExportTests(TransactionTestCase):
         )
         self.client.force_login(actor)
         url = reverse("web:vertente-export")
+        for allowed in (["export"], ["export", "stock_view"]):
+            profile.capabilities = allowed
+            profile.save()
+            self.assertEqual(self.client.get(url).status_code, 403)
+            self.assertEqual(self.client.post(url, {"days": "180"}).status_code, 403)
+            with self.assertRaises(PermissionDenied):
+                export_snapshot(actor=actor)
+        profile.capabilities = ["export", "stock_view", "history_all"]
+        profile.save()
         self.assertEqual(
             self.client.post(url, {"days": "180", "current_stock": 999999}).status_code, 200
         )
         self.ref.refresh_from_db()
         self.assertEqual(self.ref.current_stock, 120)
-        profile.capabilities = []
+        profile.capabilities = ["export", "stock_view"]
         profile.save()
         self.assertEqual(self.client.post(url, {"days": "180"}).status_code, 403)
         with self.assertRaises(PermissionDenied):
