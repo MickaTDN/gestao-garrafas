@@ -277,10 +277,17 @@ class InventoryUsabilityTests(TestCase):
 
     def test_full_inventory_cannot_remove_scope_but_can_clear_count_without_zeroing_stock(self):
         draft = self.draft(full=True)
-        line = draft.lines.get()
-        self.edit(draft, **{"form-0-units": 12, "action": f"check:{line.pk}"})
-        self.assertEqual(self.edit(draft, action=f"remove:{line.pk}").status_code, 400)
-        self.assertEqual(self.edit(draft, action=f"clear:{line.pk}").status_code, 302)
+        self.assertEqual(draft.lines.count(), Reference.objects.filter(active=True).count())
+        line = draft.lines.get(reference=self.refs["Alfa"])
+        url = reverse("web:operation-edit", args=[draft.pk]) + f"?count_reference={line.reference_id}"
+        data = self.payload(self.client.get(url))
+        response = self.client.post(url, {**data, "form-0-units": 12, "action": f"check:{line.pk}"})
+        self.assertEqual(response.status_code, 302)
+        line.refresh_from_db()
+        self.assertEqual((line.counted_quantity, line.quantity_checked), (12, True))
+        data = self.payload(self.client.get(url))
+        self.assertEqual(self.client.post(url, {**data, "action": f"remove:{line.pk}"}).status_code, 400)
+        self.assertEqual(self.client.post(url, {**data, "action": f"clear:{line.pk}"}).status_code, 302)
         line.refresh_from_db()
         self.assertEqual((line.counted_quantity, line.quantity_checked), (None, False))
         self.assertEqual(self.edit(draft, action="review").status_code, 302)

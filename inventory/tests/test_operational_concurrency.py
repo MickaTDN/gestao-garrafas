@@ -149,6 +149,30 @@ class OperationalConcurrencyTests(TransactionTestCase):
         self.ref.refresh_from_db()
         self.assertIn(self.ref.current_stock, (8, 11))
 
+    def test_full_inventory_confirmation_and_catalogue_creation_are_serialized(self):
+        draft = operations.create_draft(actor=self.admin, kind="inventory", inventory_scope="full")
+        draft = operations.save_draft(
+            draft.pk, actor=self.admin, revision=draft.revision, header={},
+            rows=[{"id": line.pk, "units": 10} for line in draft.lines.all()],
+        )
+        draft, _ = operations.review_draft(draft.pk, actor=self.admin, revision=draft.revision)
+
+        def create(actor):
+            catalog.save_reference(actor=actor, data={"name": "Nova garrafa concorrente", "location": self.location})
+
+        _, created = self.parallel([self.confirm_action(draft), create])
+        self.assertEqual(created, "ok")
+        draft.refresh_from_db()
+        catalogue_event = AuditEvent.objects.get(action="reference.created")
+        confirmation = draft.audit_events.filter(action="movement.confirmed").first()
+        if confirmation:
+            self.assertLess(confirmation.pk, catalogue_event.pk)
+            self.assertEqual(draft.status, "confirmed")
+        else:
+            self.assertEqual(draft.status, "draft")
+            self.assertFalse(draft.documents.exists())
+        self.assertEqual(draft.lines.count(), 2)
+
     def test_confirmation_races_draft_edit_without_lost_updates(self):
         draft = self.reviewed("entry", units=2)
         line = draft.lines.get()

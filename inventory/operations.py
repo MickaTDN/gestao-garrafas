@@ -11,11 +11,13 @@ from accounts.permissions import require_operation, visible_movements
 from .models import AuditEvent, Movement, MovementLine, Reference
 from .services import (
     bottle_total,
+    inventory_references,
     locked_lines,
     movement_plans,
     owned_draft,
     reference_state,
     resolve_person,
+    validate_inventory_transfer,
 )
 
 
@@ -39,7 +41,8 @@ def _invalidate(movement):
 
 @transaction.atomic
 def create_draft(
-    *, actor, kind, inventory_scope="partial", references=None, correction_of=None, reason=""
+    *, actor, kind, inventory_scope="partial", references=None, correction_of=None, reason="",
+    scope_location=None, scope_sector=None,
 ):
     require_operation(actor, kind)
     _lock()
@@ -54,6 +57,21 @@ def create_draft(
         and not visible_movements(actor, Movement.objects.filter(pk=correction_of.pk)).exists()
     ):
         raise PermissionDenied("O movimento a corrigir não está autorizado para o seu perfil.")
+    area = {}
+    if scope_location is not None or scope_sector is not None:
+        if kind != "inventory" or inventory_scope != "partial" or scope_location is None or correction_of:
+            raise ValidationError("Âmbito de localização inválido.")
+        area = {
+            "location_id": scope_location.pk,
+            "location": scope_location.name,
+            "sector_id": scope_sector.pk if scope_sector else None,
+            "sector": scope_sector.name if scope_sector else None,
+        }
+        references = inventory_references(area["location_id"], area["sector_id"])
+    elif kind == "inventory" and inventory_scope == "full":
+        references = inventory_references()
+    if (area or kind == "inventory" and inventory_scope == "full") and not references.exists():
+        raise ValidationError("O âmbito escolhido não tem referências ativas para contar.")
     movement = Movement.objects.create(
         kind=kind,
         created_by=actor,
@@ -63,9 +81,8 @@ def create_draft(
         correction_of=correction_of,
         reason=reason.strip(),
         report_requested=kind == "exit",
+        source_metadata={"inventory_area": area} if area else {},
     )
-    if kind == "inventory" and inventory_scope == "full" and references is None:
-        references = Reference.objects.filter(active=True)
     for ref in references or []:
         if not ref.active:
             raise ValidationError("Não é possível selecionar referências inativas.")
@@ -85,6 +102,7 @@ def create_draft(
         details={
             "kind": kind,
             "scope": inventory_scope,
+            **({"inventory_area": area} if area else {}),
             "correction_of": correction_of.pk if correction_of else None,
         },
     )
@@ -153,28 +171,48 @@ def save_draft(
                 raise ValidationError("Stock insuficiente para confirmar esta quantidade.")
             line.quantity_checked = True
         if movement.kind == "inventory":
+            state = reference_state(ref)
+            recorded_position = (line.count_basis.get("location"), line.count_basis.get("sector"))
+            if total is not None and line.count_basis and line.count_basis != state and not recheck:
+                # Ordinary saves, including edits to quantities, cannot acknowledge a stale count.
+                if changed or line.pk in check_ids:
+                    raise ValidationError(
+                        f"{ref.code}: o stock ou configuração mudou. Confira a contagem com o stock atual."
+                    )
             if changed or recheck or not line.count_basis:
                 # Web supplies a signed snapshot of what the counter actually saw.
-                basis = row.get("basis", reference_state(ref))
-                if basis != reference_state(ref):
+                basis = row.get("basis", state)
+                if total is not None and basis != state:
                     raise ValidationError(
                         f"{ref.code}: stock ou configuração mudou enquanto contava. Confira os valores atuais."
                     )
                 line.count_basis = basis if total is not None else {}
             line.counted_quantity = total
             line.quantity = None  # Never treat a physical count as an adjustment.
-            target = row.get("target_location") or line.target_location or ref.location
-            sector = row.get("target_sector")
+            supplied_position = row.get("target_location") or row.get("target_sector")
+            if supplied_position:
+                target = row.get("target_location") or line.target_location or ref.location
+                sector = row.get("target_sector")
+            elif recorded_position == (None, None) and not line.reason:
+                target, sector = ref.location, ref.sector
+            else:
+                target, sector = line.target_location or ref.location, line.target_sector
+            if recheck and (
+                not supplied_position
+                or (target.pk, sector.pk if sector else None) == recorded_position
+            ):
+                target, sector = ref.location, ref.sector
+            validate_inventory_transfer(
+                actor=actor, movement=movement, reference=ref, location=target, sector=sector,
+                reason=row.get("reason", ""),
+            )
             if (target.pk, sector.pk if sector else None, row.get("reason", "").strip()) != (
                 line.target_location_id,
                 line.target_sector_id,
                 line.reason,
             ) or recheck:
                 line.quantity_checked = False
-            line.target_location = (
-                row.get("target_location") or line.target_location or ref.location
-            )
-            line.target_sector = row.get("target_sector")
+            line.target_location, line.target_sector = target, sector
             if line.target_sector and line.target_sector.location_id != line.target_location_id:
                 raise ValidationError("O setor não pertence à localização escolhida.")
             if line.pk in check_ids:
@@ -197,15 +235,15 @@ def save_draft(
     remove_ids = set(remove_ids)
     if not remove_ids.issubset(by_id):
         raise ValidationError("Linha inválida para remoção.")
-    if remove_ids and movement.kind == "inventory" and movement.inventory_scope == "full":
-        raise ValidationError("Um inventário completo deve contar todas as referências abrangidas.")
+    if remove_ids and movement.fixed_inventory_scope:
+        raise ValidationError("Um inventário de âmbito fixo deve contar todas as referências abrangidas.")
     movement.lines.filter(pk__in=remove_ids).delete()
     add_ids = set(add_ids)
     refs = list(Reference.objects.filter(pk__in=add_ids).order_by("pk"))
     if len(refs) != len(add_ids) or any(not ref.active for ref in refs):
         raise ValidationError("Selecione apenas referências ativas existentes.")
-    if movement.kind == "inventory" and movement.inventory_scope == "full" and add_ids:
-        raise ValidationError("O âmbito do inventário completo foi fixado na criação.")
+    if movement.fixed_inventory_scope and add_ids:
+        raise ValidationError("O âmbito do inventário foi fixado na criação.")
     for ref in refs:
         if (
             movement.correction_of_id
@@ -244,7 +282,7 @@ def review_draft(movement_id, *, actor, revision):
     if movement.kind in ("exit", "inventory"):
         movement.validation = Movement.Validation.SIMPLE
     lines, references = locked_lines(movement)
-    plans = movement_plans(movement, lines, references)
+    plans = movement_plans(movement, lines, references, actor=actor)
     movement.review_token = uuid.uuid4()
     movement.review_snapshot = {str(pk): reference_state(ref) for pk, ref in references.items()}
     review_day = timezone.localdate()

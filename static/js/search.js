@@ -22,7 +22,7 @@
       if (current !== generation) return;
       target.innerHTML = html; // Escaped, authenticated same-origin server template.
       url.searchParams.delete('partial');
-      history.replaceState(null, '', url);
+      if (!form.hasAttribute('data-keep-filter')) history.replaceState(null, '', url);
       target.removeAttribute('aria-busy');
     } catch (error) {
       if (error.name === 'AbortError' || current !== generation) return;
@@ -44,7 +44,12 @@
   };
   input.addEventListener('input', changed);
   form.querySelectorAll('select').forEach(select => select.addEventListener('change', changed));
-  form.addEventListener('submit', event => { event.preventDefault(); clearTimeout(timer); submit(); });
+  form.addEventListener('submit', event => {
+    if (form.hasAttribute('data-keep-filter')) return;
+    event.preventDefault();
+    clearTimeout(timer);
+    submit();
+  });
   target.addEventListener('click', event => {
     const chosen = event.target.closest('[data-open-line]');
     if (chosen) {
@@ -52,7 +57,7 @@
       if (line) {
         event.preventDefault();
         line.open = true;
-        if (!form.dataset.inventory) line.querySelector('summary')?.focus();
+        line.querySelector('summary')?.focus();
         line.scrollIntoView({block: 'start'});
       }
       return;

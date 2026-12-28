@@ -22,7 +22,12 @@ from inventory.models import Movement, Person, Reference
 from inventory.ordering import inventory_order
 from inventory.presentation import entered_quantity, stock_quantity
 from inventory.reporting import can_regenerate, issued_filter, with_file_status
-from inventory.services import confirm_movement, owned_draft, reference_state
+from inventory.services import (
+    confirm_movement,
+    owned_draft,
+    reference_state,
+    validate_inventory_scope,
+)
 
 from .catalog import _errors
 from .operation_forms import (
@@ -127,14 +132,19 @@ def _search_results(request, movement, refs_page, filter_form):
     )
 
 
-def _inventory_edit_url(request, movement, line_id=None, page=1):
+def _inventory_edit_url(request, movement, line_id=None, page=1, *, focus_search=False, count_reference=None):
     params = request.GET.copy()
-    for key in ("partial", "focus", "page", "inventory_scope"):
+    for key in ("partial", "focus", "page", "inventory_scope", "focus_search"):
         params.pop(key, None)
     if page > 1:
         params["page"] = page
     if line_id:
         params["focus"] = line_id
+    if focus_search:
+        params["focus_search"] = "1"
+    if count_reference is not None:
+        params.clear()
+        params.update({"count_reference": count_reference, "focus": line_id})
     url = reverse("web:operation-edit", args=[movement.pk])
     if params:
         url += "?" + params.urlencode()
@@ -146,7 +156,7 @@ def _inventory_list_context(request, movement, refs_page, form):
         return {}
     location = form.cleaned_data.get("location") if form.is_valid() else None
     context = {"filter_location_id": location.pk if location else None}
-    if not movement.pk or movement.inventory_scope == "full":
+    if not movement.pk:
         return context
     rows = inventory_order(movement.lines.all(), "reference__").values(
         "pk",
@@ -163,7 +173,10 @@ def _inventory_list_context(request, movement, refs_page, form):
             continue
         page, row = selected[reference.pk]
         reference.count_line_id = row["pk"]
-        reference.count_url = _inventory_edit_url(request, movement, row["pk"], page)
+        reference.count_url = _inventory_edit_url(
+            request, movement, row["pk"], page,
+            count_reference=reference.pk if movement.fixed_inventory_scope else None,
+        )
         reference.count_status = (
             "Ainda não contado"
             if row["counted_quantity"] is None
@@ -192,13 +205,12 @@ def _new_movement(request, kind):
         scope_form = StartForm(
             request.POST if request.method == "POST" else None,
             initial={
-                "inventory_scope": "full"
-                if request.GET.get("inventory_scope") == "full"
-                else "partial"
+                "inventory_scope": request.GET.get("inventory_scope", "partial"),
             },
         )
         scope_form.fields.pop("reason")
-        scope_form.fields["inventory_scope"].widget.attrs["form"] = "operation-form"
+        for field in scope_form.fields.values():
+            field.widget.attrs["form"] = "operation-form"
     formset = LineFormSet(request.POST if request.method == "POST" else None, initial=[])
     filter_form, refs = _catalogue(request, kind)
     refs_page = Paginator(refs, 20).get_page(request.GET.get("ref_page"))
@@ -241,21 +253,22 @@ def _new_movement(request, kind):
                 if scope_form
                 else "partial"
             )
-            if kind == "inventory" and scope == "full" and not filter_form.is_valid():
-                raise ValidationError("Corrija os filtros do âmbito do inventário.")
+            if scope in {"full", "location"} and add_ids:
+                raise ValidationError("Prepare o âmbito fixo antes de contar as referências.")
             with transaction.atomic():
                 saved = operations.create_draft(
                     actor=request.user,
                     kind=kind,
-                    inventory_scope=scope,
-                    references=refs if kind == "inventory" and scope == "full" else None,
+                    inventory_scope="full" if scope == "full" else "partial",
+                    scope_location=scope_form.cleaned_data["scope_location"] if scope == "location" else None,
+                    scope_sector=scope_form.cleaned_data["scope_sector"] if scope == "location" else None,
                 )
                 operations.save_draft(
                     saved.pk,
                     actor=request.user,
                     revision=0,
                     header=header.cleaned_data,
-                    add_ids=add_ids if scope != "full" else (),
+                    add_ids=add_ids,
                 )
             if action == "new-reference":
                 return redirect("web:operation-reference", pk=saved.pk)
@@ -264,7 +277,7 @@ def _new_movement(request, kind):
             if kind == "inventory":
                 line = (
                     saved.lines.filter(reference_id=add_ids[-1]).first()
-                    if add_ids and scope != "full"
+                    if add_ids
                     else None
                 )
                 return redirect(_inventory_edit_url(request, saved, line.pk if line else None))
@@ -330,14 +343,21 @@ def drafts(request):
 
 
 def _initial(movement, lines):
-    return [
-        {
+    initial = []
+    for line in lines:
+        target = (line.target_location_id, line.target_sector_id)
+        if movement.kind == "inventory" and (
+            target == (line.count_basis.get("location"), line.count_basis.get("sector"))
+            or not line.count_basis and not line.reason
+        ):
+            target = (line.reference.location_id, line.reference.sector_id)
+        initial.append({
             "id": line.pk,
             "boxes": line.boxes,
             "units": line.units,
             "reason": line.reason,
-            "target_location": line.target_location_id,
-            "target_sector": line.target_sector_id,
+            "target_location": target[0],
+            "target_sector": target[1],
             "basis_token": signing.dumps(
                 {
                     "movement": movement.pk,
@@ -347,9 +367,8 @@ def _initial(movement, lines):
                 },
                 salt="count-basis",
             ),
-        }
-        for line in lines
-    ]
+        })
+    return initial
 
 
 def _saved_summary(movement, lines):
@@ -379,9 +398,16 @@ def edit(request, pk):
     ).order_by("reference__name", "pk")
     if movement.kind == "inventory":
         line_query = inventory_order(line_query, "reference__")
-        if movement.inventory_scope == "full":
+        if movement.fixed_inventory_scope:
             _, filtered_refs = _catalogue(request, movement.kind, for_counts=True)
             line_query = line_query.filter(reference__in=filtered_refs)
+            if count_reference := request.GET.get("count_reference"):
+                if (
+                    not count_reference.isascii() or not count_reference.isdigit()
+                    or len(count_reference) > 19 or int(count_reference) > 2**63 - 1
+                ):
+                    raise Http404
+                line_query = line_query.filter(reference_id=int(count_reference))
     lines_page = Paginator(line_query, 30).get_page(request.GET.get("page"))
     lines = list(lines_page.object_list)
     _require_entry_draft_visibility(request, movement)
@@ -403,12 +429,17 @@ def edit(request, pk):
     header.fields["reason"].label = (
         "Motivo da correção" if movement.correction_of_id else "Observações (opcional)"
     )
+    can_transfer = movement.kind == "inventory" and "locations_manage" in capabilities(request.user)
     formset = LineFormSet(
         request.POST if request.method == "POST" else None,
         initial=_initial(movement, lines),
-        form_kwargs={"inventory": movement.kind == "inventory"},
+        form_kwargs={"inventory": movement.kind == "inventory", "can_transfer": can_transfer},
     )
-    filter_form, refs = _catalogue(request, movement.kind)
+    filter_form, refs = _catalogue(
+        request, movement.kind, for_counts=movement.fixed_inventory_scope and request.method == "GET",
+    )
+    if movement.fixed_inventory_scope:
+        refs = refs.filter(movement_lines__movement_id=movement.pk)
     if movement.correction_of_id:
         refs = refs.filter(movement_lines__movement_id=movement.correction_of_id).distinct()
     refs_page = Paginator(refs, 20).get_page(request.GET.get("ref_page"))
@@ -421,8 +452,8 @@ def edit(request, pk):
                     reverse("web:operation-edit", args=[pk])
                     + f"?page={index // 30 + 1}&focus={line_id}#inventory-line-{line_id}"
                 )
-        if request.method == "GET" and request.GET.get("focus_search") == "1":
-            filter_form.fields["q"].widget.attrs["autofocus"] = True
+    if request.method == "GET" and request.GET.get("focus_search") == "1":
+        filter_form.fields["q"].widget.attrs["autofocus"] = True
     if request.method == "GET" and request.GET.get("partial") == "references":
         return _search_results(request, movement, refs_page, filter_form)
     if request.method == "POST" and header.is_valid() and formset.is_valid():
@@ -523,6 +554,8 @@ def edit(request, pk):
                 url = reverse("web:operation-edit", args=[pk])
                 return redirect(url + ("?" + urlencode({"page": page}) if page > 1 else ""))
             if movement.kind == "inventory":
+                if check_ids:
+                    return redirect(_inventory_edit_url(request, movement, page=lines_page.number, focus_search=True))
                 return redirect(_inventory_edit_url(request, movement, page=lines_page.number))
             return redirect(request.get_full_path())
         except (ValidationError, ValueError) as error:
@@ -539,6 +572,8 @@ def edit(request, pk):
                 messages.error(request, " ".join(error.messages))
                 return redirect(request.get_full_path())
     for line in lines:
+        if movement.kind == "inventory":
+            line.count_stale = bool(line.count_basis and line.count_basis != reference_state(line.reference))
         line.entered_display = entered_quantity(
             line.boxes,
             line.units,
@@ -561,6 +596,7 @@ def edit(request, pk):
             "resuming_entry": movement.local_entry and movement.date != timezone.localdate(),
             "saved_summary": summary,
             "saved_total": sum(quantity or 0 for _, quantity, _ in summary),
+            "can_transfer": can_transfer,
             "header": header,
             "formset": formset,
             "pairs": pairs,
@@ -669,6 +705,11 @@ def review(request, pk):
             }
         )
     proposals = movement.review_snapshot.get("__proposals__", [])
+    scope_error = None
+    try:
+        validate_inventory_scope(movement, (line.reference_id for line in lines))
+    except ValidationError as error:
+        scope_error = error.messages[0]
     return render(
         request,
         "web/operations/review.html",
@@ -680,8 +721,15 @@ def review(request, pk):
             "form": form,
             "plans": plans,
             "stale_review": stale_review,
+            "scope_error": scope_error,
             "reference_proposals": proposals,
             "total_references": len(plans) + len(proposals),
+            "inventory_differences": sum(bool(plan["quantity"]) for plan in plans),
+            "inventory_transfers": sum(
+                (line.target_location_id, line.target_sector_id)
+                != (line.reference.location_id, line.reference.sector_id)
+                for line in lines
+            ) if movement.kind == "inventory" else 0,
             "total_bottles": sum(abs(plan["quantity"]) for plan in plans if plan["quantity"] is not None)
             + sum(proposal["total"] for proposal in proposals),
         },
@@ -813,7 +861,8 @@ def correction(request, pk):
         visible_movements(request.user, Movement.objects.all()), pk=pk, status="confirmed"
     )
     form = StartForm(request.POST if request.method == "POST" else None)
-    form.fields.pop("inventory_scope")
+    for field in ("inventory_scope", "scope_location", "scope_sector"):
+        form.fields.pop(field)
     form.fields["reason"].required = True
     if request.method == "POST" and form.is_valid():
         try:
