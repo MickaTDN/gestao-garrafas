@@ -39,6 +39,7 @@ urlpatterns = [
     path("rascunhos/", operations.drafts, name="drafts"),
     path("operacoes/<int:pk>/editar/", operations.edit, name="operation-edit"),
     path("operacoes/<int:pk>/conferir/", operations.review, name="operation-review"),
+    path("operacoes/<int:pk>/reconciliar-ambito/", operations.reconcile_inventory, name="inventory-reconcile"),
     path("operacoes/<int:pk>/cancelar/", operations.cancel, name="operation-cancel"),
     path(
         "operacoes/<int:pk>/nova-referencia/", operations.new_reference, name="operation-reference"

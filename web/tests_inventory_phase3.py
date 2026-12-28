@@ -3,12 +3,13 @@ from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.core.exceptions import PermissionDenied, ValidationError
+from django.db import IntegrityError
 from django.test import TestCase
 from django.urls import reverse
 from django.utils import timezone
 
 from accounts.models import AccessProfile
-from inventory import operations
+from inventory import catalog, operations
 from inventory.documents import verified_bytes
 from inventory.models import (
     AuditEvent,
@@ -17,6 +18,8 @@ from inventory.models import (
     LocationChange,
     Movement,
     Reference,
+    ReportFile,
+    ReportNumber,
     ReportSequence,
     Sector,
 )
@@ -64,6 +67,165 @@ class InventoryPhase3Tests(TestCase):
 
     def confirm(self, actor, draft):
         return confirm_movement(draft.pk, actor=actor, review_token=draft.review_token, report_requested=False)
+
+    def update_reference(self, reference, **changes):
+        reference.refresh_from_db()
+        return catalog.save_reference(actor=self.admin, reference_id=reference.pk, data={
+            "name": reference.name, "box_capacity": reference.box_capacity,
+            "location": reference.location, "sector": reference.sector, **changes,
+        })
+
+    def count_everything(self, actor, draft):
+        return self.save(actor, draft, [
+            {"id": line.pk, "units": line.reference.current_stock}
+            for line in draft.lines.select_related("reference").order_by("pk")
+        ])
+
+    def test_catalogue_aba_for_capacity_location_and_active_state_invalidates_review(self):
+        draft = self.review(self.admin, self.count_everything(self.admin, self.prepare(
+            self.admin, references=[self.ref, self.zero],
+        )))
+        for label, reference, changes in (
+            ("capacidade", self.ref, lambda: [
+                self.update_reference(self.ref, box_capacity=8), self.update_reference(self.ref, box_capacity=6),
+            ]),
+            ("localização", self.ref, lambda: [
+                self.update_reference(self.ref, location=self.destination, sector=self.other_sector),
+                self.update_reference(self.ref, location=self.location, sector=self.sector),
+            ]),
+            ("estado", self.zero, lambda: [
+                catalog.set_reference_active(actor=self.admin, reference_id=self.zero.pk, active=False),
+                catalog.set_reference_active(actor=self.admin, reference_id=self.zero.pk, active=True),
+            ]),
+        ):
+            with self.subTest(configuracao=label):
+                reference.refresh_from_db()
+                before = reference.stock_version, reference.current_stock
+                changes()
+                reference.refresh_from_db()
+                self.assertEqual((reference.stock_version, reference.current_stock), (before[0] + 2, before[1]))
+                with self.assertRaisesMessage(ValidationError, "configuração alterados"):
+                    self.confirm(self.admin, draft)
+                self.assertFalse(ReportNumber.objects.exists())
+                lines = draft.lines.select_related("reference")
+                draft = self.save(self.admin, draft, [
+                    {"id": line.pk, "units": line.reference.current_stock} for line in lines
+                ], recheck=True)
+                draft = self.review(self.admin, draft)
+        name_version = Reference.objects.get(pk=self.ref.pk).stock_version
+        renamed = self.update_reference(self.ref, name="Designação fictícia revista", alert_enabled=True, minimum=4)
+        self.assertEqual(renamed.stock_version, name_version)
+        result = self.confirm(self.admin, draft)
+        self.assertEqual(result.status, "confirmed")
+        self.assertEqual(result.lines.get(reference=self.ref).reference_name, renamed.name)
+
+    def test_reconciling_addition_preserves_460_counts_and_replay_stays_idempotent(self):
+        Reference.objects.bulk_create([
+            Reference(code=f"INV-MASS-{i:03}", name=f"Lote fictício {i:03}", location=self.destination)
+            for i in range(457)
+        ])
+        self.client.force_login(self.admin)
+        draft = self.review(self.admin, self.count_everything(
+            self.admin, self.prepare(self.admin, inventory_scope="full"),
+        ))
+        recorded = dict(draft.lines.values_list("pk", "counted_quantity"))
+        self.assertEqual(len(recorded), 460)
+        new = catalog.save_reference(actor=self.admin, data={"name": "Nova garrafa obrigatória", "location": self.location})
+        url = reverse("web:inventory-reconcile", args=[draft.pk])
+        review_url = reverse("web:operation-review", args=[draft.pk])
+        self.assertContains(self.client.get(review_url), "Rever reconciliação do âmbito")
+        old_token = draft.review_token
+        response = self.client.get(url)
+        self.assertEqual(response.context["plan"]["summary"], {
+            "preserved": 460, "invalidated": 0, "added": 1, "removed": 0, "pending": 1,
+        })
+        payload = {"preview": response.context["preview"], "confirm": "yes"}
+        self.assertEqual(self.client.post(url, {"preview": payload["preview"]}).status_code, 400)
+        self.assertEqual(self.client.post(url, {**payload, "preview": payload["preview"] + "x"}).status_code, 400)
+        edit = reverse("web:operation-edit", args=[draft.pk])
+        self.assertRedirects(self.client.post(url, payload), edit)
+        self.assertRedirects(self.client.post(url, payload), edit)
+        draft.refresh_from_db()
+        self.assertEqual(draft.audit_events.filter(action="movement.inventory_reconciled").count(), 1)
+        self.assertEqual(dict(draft.lines.exclude(reference=new).values_list("pk", "counted_quantity")), recorded)
+        self.assertIsNone(draft.lines.get(reference=new).counted_quantity)
+        self.assertIsNone(draft.review_token)
+        self.assertFalse(Document.objects.exists())
+        self.assertEqual(Reference.objects.get(pk=self.ref.pk).current_stock, 12)
+        draft = self.save(self.admin, draft, [{"id": draft.lines.get(reference=new).pk, "units": 0}])
+        self.assertNotEqual(self.review(self.admin, draft).review_token, old_token)
+
+    def test_reconciliation_preserves_removed_evidence_and_resets_stale_counts(self):
+        self.client.force_login(self.operator)
+        draft = self.review(self.operator, self.count_everything(self.operator, self.prepare(
+            self.operator, scope_location=self.location, scope_sector=self.sector,
+        )))
+        self.update_reference(self.ref, location=self.destination, sector=self.other_sector)
+        self.update_reference(self.zero, box_capacity=6)
+        url = reverse("web:inventory-reconcile", args=[draft.pk])
+        response = self.client.get(url)
+        self.assertContains(response, self.ref.code)
+        self.assertEqual(response.context["plan"]["summary"], {
+            "preserved": 0, "invalidated": 1, "added": 0, "removed": 1, "pending": 1,
+        })
+        payload = {"preview": response.context["preview"], "confirm": "yes"}
+        self.profile.capabilities = ["stock_view"]
+        self.profile.save(update_fields=["capabilities"])
+        self.assertEqual(self.client.post(url, payload).status_code, 403)
+        self.profile.capabilities = ["inventory"]
+        self.profile.save(update_fields=["capabilities"])
+        next_day = timezone.now() + timedelta(days=1)
+        with patch("django.utils.timezone.now", return_value=next_day):
+            with self.assertRaisesMessage(ValidationError, "próprio dia"):
+                operations.inventory_reconciliation(draft.pk, actor=self.operator)
+        self.assertFalse(draft.audit_events.filter(action="movement.inventory_reconciled").exists())
+        self.assertEqual(self.client.post(url, payload).status_code, 302)
+        recorded = draft.audit_events.get(action="movement.inventory_reconciled").details
+        self.assertEqual(recorded["removed"][0]["counted_quantity"], 12)
+        self.assertEqual(recorded["removed"][0]["reference_id"], self.ref.pk)
+        self.assertEqual(recorded["invalidated"][0]["counted_quantity"], 0)
+        remaining = draft.lines.get()
+        self.assertEqual((remaining.reference_id, remaining.counted_quantity, remaining.count_basis), (self.zero.pk, None, {}))
+        self.assertEqual(Reference.objects.get(pk=self.ref.pk).current_stock, 12)
+
+    def test_scope_aba_invalidates_review_without_invalidating_unchanged_counts(self):
+        draft = self.review(self.admin, self.count_everything(self.admin, self.prepare(
+            self.admin, scope_location=self.location,
+        )))
+        self.update_reference(self.outside, location=self.location)
+        self.update_reference(self.outside, location=self.destination)
+        with self.assertRaisesMessage(ValidationError, "âmbito do inventário mudou"):
+            self.confirm(self.admin, draft)
+        plan = operations.inventory_reconciliation(draft.pk, actor=self.admin)
+        self.assertEqual(plan["summary"], {
+            "preserved": 2, "invalidated": 0, "added": 0, "removed": 0, "pending": 0,
+        })
+
+    def test_pdf_persistence_failure_rolls_back_document_stock_transfer_number_and_audit(self):
+        draft = self.prepare(self.admin, references=[self.ref])
+        draft = self.review(self.admin, self.save(self.admin, draft, [{
+            "id": draft.lines.get().pk, "units": 10, "target_location": self.destination, "reason": "Ajuste fictício",
+        }]))
+        before = AuditEvent.objects.count()
+        persist = ReportFile.objects.create
+
+        def persist_corrupted_pdf(**kwargs):
+            self.assertTrue(Document.objects.filter(movement=draft, kind="pdf").exists())
+            return persist(**{**kwargs, "payload": b"PDF adulterado para teste"})
+
+        with patch("inventory.documents.ReportFile.objects.create", side_effect=persist_corrupted_pdf):
+            with self.assertRaisesMessage(IntegrityError, "Restored PDF must equal original evidence"):
+                self.confirm(self.admin, draft)
+        self.ref.refresh_from_db()
+        draft.refresh_from_db()
+        self.assertEqual((draft.status, self.ref.location_id, self.ref.current_stock), ("draft", self.location.pk, 12))
+        self.assertFalse(LocationChange.objects.exists())
+        self.assertFalse(Document.objects.exists())
+        self.assertFalse(ReportFile.objects.exists())
+        self.assertFalse(ReportSequence.objects.exists())
+        self.assertFalse(ReportNumber.objects.exists())
+        self.assertEqual(AuditEvent.objects.count(), before)
+        self.assertEqual(self.confirm(self.admin, draft).report_number.number, 1)
 
     def test_location_scope_uses_explicit_area_and_includes_active_zero_independently_of_search(self):
         self.client.force_login(self.admin)

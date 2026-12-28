@@ -1,6 +1,7 @@
 """Server-rendered operational screens. All writes delegate to domain services."""
 
 from urllib.parse import urlencode
+from uuid import uuid4
 
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
@@ -24,8 +25,10 @@ from inventory.presentation import entered_quantity, stock_quantity
 from inventory.reporting import can_regenerate, issued_filter, with_file_status
 from inventory.services import (
     confirm_movement,
+    inventory_count_state,
     owned_draft,
     reference_state,
+    review_reference_state,
     validate_inventory_scope,
 )
 
@@ -166,6 +169,7 @@ def _inventory_list_context(request, movement, refs_page, form):
         "counted_quantity",
         "box_capacity",
         "quantity_checked",
+        "count_basis",
     )
     selected = {row["reference_id"]: (index // 30 + 1, row) for index, row in enumerate(rows)}
     for reference in refs_page:
@@ -184,7 +188,11 @@ def _inventory_list_context(request, movement, refs_page, form):
                 row["boxes"], row["units"], row["counted_quantity"], row["box_capacity"]
             )
         )
-        reference.count_checked = row["quantity_checked"]
+        reference.count_has_value = row["counted_quantity"] is not None
+        reference.count_stale = reference.count_has_value and (
+            inventory_count_state(row["count_basis"]) != review_reference_state(movement, reference)
+        )
+        reference.count_checked = row["quantity_checked"] and not reference.count_stale
     return context
 
 
@@ -573,7 +581,9 @@ def edit(request, pk):
                 return redirect(request.get_full_path())
     for line in lines:
         if movement.kind == "inventory":
-            line.count_stale = bool(line.count_basis and line.count_basis != reference_state(line.reference))
+            line.count_stale = line.counted_quantity is not None and (
+                inventory_count_state(line.count_basis) != review_reference_state(movement, line.reference)
+            )
         line.entered_display = entered_quantity(
             line.boxes,
             line.units,
@@ -597,6 +607,7 @@ def edit(request, pk):
             "saved_summary": summary,
             "saved_total": sum(quantity or 0 for _, quantity, _ in summary),
             "can_transfer": can_transfer,
+            "scope_error": _inventory_scope_error(movement, movement.lines.values_list("reference_id", flat=True)),
             "header": header,
             "formset": formset,
             "pairs": pairs,
@@ -628,6 +639,58 @@ def _confirmed_retry(request, pk):
         require_operation(request.user, movement.kind)
         return redirect("web:operation-detail", pk=pk)
     return None
+
+
+def _inventory_scope_error(movement, reference_ids):
+    try:
+        validate_inventory_scope(movement, reference_ids)
+    except ValidationError as error:
+        return error.messages[0]
+    return None
+
+
+@operation_required
+@require_http_methods(["GET", "POST"])
+@sensitive_post_parameters("preview")
+def reconcile_inventory(request, pk):
+    movement = _own(request, pk)
+    salt = "inventory-scope-reconciliation"
+    error = None
+    binding = {"movement": pk, "actor": request.user.pk}
+    if request.method == "POST":
+        try:
+            if request.POST.get("confirm") != "yes":
+                raise ValidationError("Confirme explicitamente a reconciliação do âmbito.")
+            approval = signing.loads(request.POST.get("preview", ""), salt=salt, max_age=3600)
+            if any(approval.get(key) != value for key, value in binding.items()):
+                raise ValidationError("A pré-visualização pertence a outra operação ou utilizador.")
+            summary = operations.inventory_reconciliation(
+                pk, actor=request.user, revision=approval["revision"],
+                digest=approval["digest"], request_id=approval["request"],
+            )
+        except signing.BadSignature:
+            error = "A pré-visualização é inválida ou expirou. Reveja o âmbito e volte a confirmar."
+        except ValidationError as exc:
+            error = " ".join(exc.messages)
+        else:
+            messages.success(
+                request,
+                f"Âmbito reconciliado. Preservadas: {summary['preserved']}; invalidadas: {summary['invalidated']}; "
+                f"acrescentadas: {summary['added']}; retiradas: {summary['removed']}. Faça uma nova conferência.",
+            )
+            return redirect("web:operation-edit", pk=pk)
+    try:
+        plan = operations.inventory_reconciliation(pk, actor=request.user)
+    except ValidationError as exc:
+        plan, token = None, None
+        error = error or " ".join(exc.messages)
+    else:
+        token = signing.dumps({
+            **binding, "request": uuid4().hex, "revision": plan["revision"], "digest": plan["digest"],
+        }, salt=salt)
+    return render(request, "web/operations/reconcile_inventory.html", {
+        "movement": movement, "plan": plan, "preview": token, "error": error, "section": "inventory",
+    }, status=400 if error else 200)
 
 
 @operation_required
@@ -686,7 +749,9 @@ def review(request, pk):
     stale_review = False
     for line in lines:
         snapshot = movement.review_snapshot.get(str(line.reference_id), {})
-        changed = snapshot != reference_state(line.reference)
+        if movement.kind == "inventory":
+            snapshot = inventory_count_state(snapshot)
+        changed = snapshot != review_reference_state(movement, line.reference)
         stale_review = stale_review or changed
         before = snapshot.get("stock", 0)
         quantity = line.counted_quantity - before if movement.kind == "inventory" else line.quantity
@@ -705,11 +770,7 @@ def review(request, pk):
             }
         )
     proposals = movement.review_snapshot.get("__proposals__", [])
-    scope_error = None
-    try:
-        validate_inventory_scope(movement, (line.reference_id for line in lines))
-    except ValidationError as error:
-        scope_error = error.messages[0]
+    scope_error = _inventory_scope_error(movement, (line.reference_id for line in lines))
     return render(
         request,
         "web/operations/review.html",

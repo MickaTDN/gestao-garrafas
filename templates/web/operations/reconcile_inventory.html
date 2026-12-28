@@ -1,0 +1,31 @@
+{% extends 'base.html' %}
+{% block title %}Reconciliação do inventário{% endblock %}
+{% block content %}
+<div class="intro"><h1>Reconciliação do âmbito do inventário</h1></div>
+<section class="card stack">
+  <p>{% include 'web/operations/inventory_scope.html' %}</p>
+  {% if error %}<p class="banner" role="alert">{{ error }}</p>{% endif %}
+  {% if plan %}
+    <dl>
+      <dt>Contagens preservadas</dt><dd>{{ plan.summary.preserved }}</dd>
+      <dt>Contagens invalidadas</dt><dd>{{ plan.summary.invalidated }}</dd>
+      <dt>Referências acrescentadas</dt><dd>{{ plan.summary.added }}</dd>
+      <dt>Referências retiradas</dt><dd>{{ plan.summary.removed }}</dd>
+      <dt>Referências por contar após reconciliação</dt><dd>{{ plan.summary.pending }}</dd>
+    </dl>
+    {% if plan.removed %}
+      <h2>Referências que saíram do âmbito</h2>
+      <ul>{% for reference in plan.removed %}<li>{{ reference.code }} · {{ reference.name }}</li>{% endfor %}</ul>
+      <p>As contagens anteriores destas referências ficam registadas na auditoria do rascunho.</p>
+    {% endif %}
+    <p>As contagens pendentes exigem verificação. Depois, guarde e confira novamente todo o inventário antes de o confirmar.</p>
+    <form method="post" class="stack">
+      {% csrf_token %}
+      <input type="hidden" name="preview" value="{{ preview }}">
+      <label class="toggle"><input type="checkbox" name="confirm" value="yes" required>Confirmo a reconciliação do âmbito deste inventário</label>
+      <div><button class="btn" type="submit">Reconciliar âmbito</button></div>
+    </form>
+  {% endif %}
+  <div><a class="btn secondary" href="{% url 'web:operation-edit' movement.pk %}">Voltar ao rascunho</a></div>
+</section>
+{% endblock %}

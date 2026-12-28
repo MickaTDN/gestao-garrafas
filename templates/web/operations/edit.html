@@ -15,6 +15,7 @@
     <p>A pesquisa ajuda a encontrar referências. O inventário completo inclui todas as referências ativas, incluindo as de stock zero.</p>
   {% else %}
     <p>{% include 'web/operations/inventory_scope.html' %} · {{ counted }} / {{ total_lines }} referências contadas.</p>
+    {% if scope_error %}<p role="alert">{{ scope_error }}</p>{% if not expired %}<a class="btn secondary" href="{% url 'web:inventory-reconcile' movement.pk %}">Rever reconciliação do âmbito</a>{% endif %}{% endif %}
   {% endif %}
   <p>Deixe os campos vazios para indicar uma contagem pendente. Introduza 0 para registar uma contagem de zero.</p>
 </section>

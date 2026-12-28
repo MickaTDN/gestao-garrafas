@@ -4,6 +4,7 @@ from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 from django.utils import timezone
 
+from .catalog import inventory_membership, inventory_scope_changes, inventory_scope_key
 from .models import (
     AuditEvent,
     Location,
@@ -32,7 +33,7 @@ def resolve_person(name):
 
 
 def reference_state(reference):
-    # Version detects stock changed and restored to the same number (ABA).
+    # Version detects stock or catalogue rules changed and then restored (ABA).
     return {
         "stock": reference.current_stock,
         "version": reference.stock_version,
@@ -42,6 +43,15 @@ def reference_state(reference):
         "active": reference.active,
         "name": reference.name,
     }
+
+
+def inventory_count_state(state):
+    return {key: value for key, value in state.items() if key != "name"}
+
+
+def review_reference_state(movement, reference):
+    state = reference_state(reference)
+    return inventory_count_state(state) if movement.kind == Movement.Kind.INVENTORY else state
 
 
 def bottle_total(boxes, units, capacity):
@@ -108,13 +118,30 @@ def validate_inventory_transfer(*, actor, movement, reference, location, sector,
         raise ValidationError(f"{reference.code}: indique o motivo da transferência de localização ou setor.")
 
 
+def inventory_scope_state(movement):
+    area = movement.source_metadata.get("inventory_area", {})
+    location_id, sector_id = area.get("location_id"), area.get("sector_id")
+    expected = inventory_references(location_id, sector_id)
+    version = AuditEvent.objects.filter(
+        details__inventory_scopes__has_key=inventory_scope_key(location_id, sector_id),
+    ).order_by("-pk").values_list("pk", flat=True).first() or 0
+    return expected, version
+
+
+def inventory_scope_changed(movement, version):
+    baseline = movement.source_metadata.get("inventory_scope_version")
+    if baseline is None:
+        # Rascunhos existentes têm um evento de criação, anterior às mudanças posteriores.
+        baseline = movement.audit_events.filter(action="movement.created").values_list("pk", flat=True).first() or 0
+    return version > baseline
+
+
 def validate_inventory_scope(movement, reference_ids):
     if movement.fixed_inventory_scope:
-        area = movement.source_metadata.get("inventory_area", {})
-        expected = inventory_references(area.get("location_id"), area.get("sector_id"))
-        if set(expected.values_list("pk", flat=True)) != set(reference_ids):
+        expected, version = inventory_scope_state(movement)
+        if inventory_scope_changed(movement, version) or set(expected.values_list("pk", flat=True)) != set(reference_ids):
             raise ValidationError(
-                "O âmbito do inventário mudou. Preserve o rascunho e inicie um novo inventário com o âmbito atual."
+                "O âmbito do inventário mudou. Reveja e confirme a reconciliação do âmbito antes de continuar."
             )
 
 
@@ -164,7 +191,7 @@ def movement_plans(movement, lines, references, *, actor, signed=False):
                 )
             if total != line.counted_quantity:
                 raise ValidationError("As caixas e garrafas não correspondem à contagem física.")
-            if line.count_basis != reference_state(ref):
+            if inventory_count_state(line.count_basis) != review_reference_state(movement, ref):
                 conflicts.append(
                     f"{ref.code}: stock na contagem {line.count_basis.get('stock', '—')}, stock atual {ref.current_stock}. Stock ou configuração alterados; volte a conferir explicitamente."
                 )
@@ -293,7 +320,7 @@ def confirm_movement(
             movement.report_requested = report_requested
         if not review_token or str(movement.review_token) != str(review_token):
             raise ValidationError("Reveja a operação antes de confirmar.")
-        snapshot = {str(pk): reference_state(ref) for pk, ref in references.items()}
+        snapshot = {str(pk): review_reference_state(movement, ref) for pk, ref in references.items()}
         if movement.local_entry:
             snapshot["__official_date__"] = today.isoformat()
         from .proposals import materialize
@@ -302,7 +329,10 @@ def confirm_movement(
         proposals = proposal_snapshot(movement, actor=actor)
         if proposals:
             snapshot["__proposals__"] = proposals
-        if movement.review_snapshot != snapshot:
+        recorded = movement.review_snapshot
+        if movement.kind == Movement.Kind.INVENTORY:
+            recorded = {key: inventory_count_state(state) for key, state in recorded.items()}
+        if recorded != snapshot:
             raise ValidationError(
                 "O stock ou a configuração mudou desde a conferência. Reveja novamente a operação."
             )
@@ -342,6 +372,10 @@ def confirm_movement(
                     "change_id": change.pk,
                     "before": [ref.location_id, ref.sector_id],
                     "after": [location.pk, sector.pk if sector else None],
+                    **inventory_scope_changes(
+                        inventory_membership(ref.location_id, ref.sector_id),
+                        inventory_membership(location.pk, sector.pk if sector else None),
+                    ),
                 },
             )
         ref.current_stock = plan["after"]

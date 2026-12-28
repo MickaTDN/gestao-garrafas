@@ -46,8 +46,12 @@
       const equivalentDifference = line.querySelector('.line-difference-equivalent');
       if (equivalentDifference) {
         const absolute = Math.abs(difference);
+        const whole = capacity ? Math.floor(absolute / capacity) : 0;
+        const loose = capacity ? absolute % capacity : 0;
         equivalentDifference.textContent = difference !== null && capacity
-          ? `(${difference < 0 ? '−' : ''}${Math.floor(absolute / capacity)} cx + ${absolute % capacity} un.)`
+          ? (difference < 0 && whole === 0
+              ? `(−${loose} un.)`
+              : `(${difference < 0 ? '−' : ''}${whole} cx + ${loose} un.)`)
           : '';
       }
     };
