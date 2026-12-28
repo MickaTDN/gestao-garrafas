@@ -1,0 +1,5 @@
+{% with area=movement.source_metadata.inventory_area %}
+{% if area %}Parcial por localização · {{ area.location }}{% if area.sector %} · {{ area.sector }}{% endif %}
+{% elif movement.inventory_scope == 'full' %}Inventário completo
+{% else %}Parcial por referência{% endif %}
+{% endwith %}

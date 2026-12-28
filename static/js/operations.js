@@ -6,7 +6,17 @@
   const searchScope = document.querySelector('#reference-search input[name="inventory_scope"]');
   if (scope && searchScope) {
     const prepare = document.querySelector('#prepare-full');
-    const updateScope = () => { searchScope.value = scope.value; if (prepare) prepare.hidden = scope.value !== 'full'; };
+    const area = document.querySelector('#inventory-area');
+    const results = document.querySelector('#reference-results');
+    const updateScope = () => {
+      const byReference = scope.value !== 'full' && scope.value !== 'location';
+      searchScope.value = scope.value;
+      prepare.hidden = byReference;
+      searchScope.form.hidden = !byReference;
+      results.hidden = !byReference;
+      area.hidden = scope.value !== 'location';
+      area.querySelectorAll('select').forEach(field => { field.disabled = area.hidden; });
+    };
     scope.addEventListener('change', updateScope);
     updateScope();
   }
@@ -27,7 +37,23 @@
       const equivalent = after !== null && after >= 0 && capacity ? ` (${Math.floor(after / capacity)} cx + ${after % capacity} un.)` : '';
       line.querySelector('.line-total').textContent = total === null ? '—' : total;
       line.querySelector('.line-after').textContent = after === null ? '—' : after < 0 ? 'Stock insuficiente' : `${after} garrafas${equivalent}`;
-      line.querySelector('.line-difference').textContent = difference === null ? '—' : (difference > 0 ? '+' : '') + difference;
+      const differenceOutput = line.querySelector('.line-difference');
+      differenceOutput.textContent = difference === null ? '—' : (difference > 0 ? '+' : '') + difference;
+      if (form.dataset.kind === 'inventory') {
+        differenceOutput.classList.toggle('chip', difference !== null);
+        differenceOutput.classList.toggle('warn', difference !== null && difference !== 0);
+      }
+      const equivalentDifference = line.querySelector('.line-difference-equivalent');
+      if (equivalentDifference) {
+        const absolute = Math.abs(difference);
+        const whole = capacity ? Math.floor(absolute / capacity) : 0;
+        const loose = capacity ? absolute % capacity : 0;
+        equivalentDifference.textContent = difference !== null && capacity
+          ? (difference < 0 && whole === 0
+              ? `(−${loose} un.)`
+              : `(${difference < 0 ? '−' : ''}${whole} cx + ${loose} un.)`)
+          : '';
+      }
     };
     boxes.addEventListener('input', update);
     units.addEventListener('input', update);

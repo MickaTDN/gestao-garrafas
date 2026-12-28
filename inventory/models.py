@@ -252,6 +252,12 @@ class Movement(models.Model):
         )
 
     @property
+    def fixed_inventory_scope(self):
+        return self.kind == self.Kind.INVENTORY and (
+            self.inventory_scope == "full" or "inventory_area" in self.source_metadata
+        )
+
+    @property
     def display_number(self):
         if self.status == self.Status.CONFIRMED:
             try:

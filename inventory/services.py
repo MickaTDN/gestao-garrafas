@@ -4,6 +4,7 @@ from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 from django.utils import timezone
 
+from .catalog import inventory_membership, inventory_scope_changes, inventory_scope_key
 from .models import (
     AuditEvent,
     Location,
@@ -32,7 +33,7 @@ def resolve_person(name):
 
 
 def reference_state(reference):
-    # Version detects stock changed and restored to the same number (ABA).
+    # Version detects stock or catalogue rules changed and then restored (ABA).
     return {
         "stock": reference.current_stock,
         "version": reference.stock_version,
@@ -42,6 +43,15 @@ def reference_state(reference):
         "active": reference.active,
         "name": reference.name,
     }
+
+
+def inventory_count_state(state):
+    return {key: value for key, value in state.items() if key != "name"}
+
+
+def review_reference_state(movement, reference):
+    state = reference_state(reference)
+    return inventory_count_state(state) if movement.kind == Movement.Kind.INVENTORY else state
 
 
 def bottle_total(boxes, units, capacity):
@@ -84,10 +94,62 @@ def locked_lines(movement):
     return lines, references
 
 
-def movement_plans(movement, lines, references, *, signed=False):
+def inventory_references(location_id=None, sector_id=None):
+    refs = Reference.objects.filter(active=True)
+    if location_id is not None:
+        if not Location.objects.filter(pk=location_id, active=True).exists() or (
+            sector_id is not None
+            and not Sector.objects.filter(pk=sector_id, location_id=location_id, active=True).exists()
+        ):
+            raise ValidationError("A localização ou setor do inventário deixou de estar disponível.")
+        refs = refs.filter(location_id=location_id)
+        if sector_id is not None:
+            refs = refs.filter(sector_id=sector_id)
+    return refs
+
+
+def validate_inventory_transfer(*, actor, movement, reference, location, sector, reason):
+    if (location.pk, sector.pk if sector else None) == (reference.location_id, reference.sector_id):
+        return
+    from accounts.permissions import require_access
+
+    require_access(actor, "locations_manage")
+    if not (reason.strip() or movement.reason.strip()):
+        raise ValidationError(f"{reference.code}: indique o motivo da transferência de localização ou setor.")
+
+
+def inventory_scope_state(movement):
+    area = movement.source_metadata.get("inventory_area", {})
+    location_id, sector_id = area.get("location_id"), area.get("sector_id")
+    expected = inventory_references(location_id, sector_id)
+    version = AuditEvent.objects.filter(
+        details__inventory_scopes__has_key=inventory_scope_key(location_id, sector_id),
+    ).order_by("-pk").values_list("pk", flat=True).first() or 0
+    return expected, version
+
+
+def inventory_scope_changed(movement, version):
+    baseline = movement.source_metadata.get("inventory_scope_version")
+    if baseline is None:
+        # Rascunhos existentes têm um evento de criação, anterior às mudanças posteriores.
+        baseline = movement.audit_events.filter(action="movement.created").values_list("pk", flat=True).first() or 0
+    return version > baseline
+
+
+def validate_inventory_scope(movement, reference_ids):
+    if movement.fixed_inventory_scope:
+        expected, version = inventory_scope_state(movement)
+        if inventory_scope_changed(movement, version) or set(expected.values_list("pk", flat=True)) != set(reference_ids):
+            raise ValidationError(
+                "O âmbito do inventário mudou. Reveja e confirme a reconciliação do âmbito antes de continuar."
+            )
+
+
+def movement_plans(movement, lines, references, *, actor, signed=False):
     """Validate everything before writing. Caller holds locks, including catalogue lock."""
     from .proposals import pending
 
+    validate_inventory_scope(movement, references)
     if not lines and not (movement.kind == "entry" and pending(movement)):
         raise ValidationError("Adicione pelo menos uma referência.")
     if movement.kind in ("entry", "exit") and not movement.person_id:
@@ -129,10 +191,11 @@ def movement_plans(movement, lines, references, *, signed=False):
                 )
             if total != line.counted_quantity:
                 raise ValidationError("As caixas e garrafas não correspondem à contagem física.")
-            if line.count_basis != reference_state(ref):
+            if inventory_count_state(line.count_basis) != review_reference_state(movement, ref):
                 conflicts.append(
                     f"{ref.code}: stock na contagem {line.count_basis.get('stock', '—')}, stock atual {ref.current_stock}. Stock ou configuração alterados; volte a conferir explicitamente."
                 )
+                continue
             quantity = total - ref.current_stock
             if quantity and not (line.reason.strip() or movement.reason.strip()):
                 raise ValidationError(f"{ref.code}: indique o motivo da diferença de inventário.")
@@ -170,6 +233,10 @@ def movement_plans(movement, lines, references, *, signed=False):
                 sector and sector.pk != ref.sector_id and not sector.active
             ):
                 raise ValidationError("Escolha localizações e setores ativos.")
+            validate_inventory_transfer(
+                actor=actor, movement=movement, reference=ref, location=location,
+                sector=sector, reason=line.reason,
+            )
         plans.append(
             {
                 "line": line,
@@ -245,7 +312,7 @@ def confirm_movement(
     elif signature_data:
         raise ValidationError("Selecione validação por assinatura para a associar à operação.")
     lines, references = locked_lines(movement)
-    plans = movement_plans(movement, lines, references, signed=signature is not None)
+    plans = movement_plans(movement, lines, references, actor=actor, signed=signature is not None)
     if movement.workflow_version:
         if movement.kind == "entry":
             if type(report_requested) is not bool:
@@ -253,7 +320,7 @@ def confirm_movement(
             movement.report_requested = report_requested
         if not review_token or str(movement.review_token) != str(review_token):
             raise ValidationError("Reveja a operação antes de confirmar.")
-        snapshot = {str(pk): reference_state(ref) for pk, ref in references.items()}
+        snapshot = {str(pk): review_reference_state(movement, ref) for pk, ref in references.items()}
         if movement.local_entry:
             snapshot["__official_date__"] = today.isoformat()
         from .proposals import materialize
@@ -262,14 +329,17 @@ def confirm_movement(
         proposals = proposal_snapshot(movement, actor=actor)
         if proposals:
             snapshot["__proposals__"] = proposals
-        if movement.review_snapshot != snapshot:
+        recorded = movement.review_snapshot
+        if movement.kind == Movement.Kind.INVENTORY:
+            recorded = {key: inventory_count_state(state) for key, state in recorded.items()}
+        if recorded != snapshot:
             raise ValidationError(
                 "O stock ou a configuração mudou desde a conferência. Reveja novamente a operação."
             )
         if proposals:
             materialize(movement, actor=actor)
             lines, references = locked_lines(movement)
-            plans = movement_plans(movement, lines, references, signed=signature is not None)
+            plans = movement_plans(movement, lines, references, actor=actor, signed=signature is not None)
     for plan in plans:
         line, ref = plan["line"], plan["reference"]
         line.quantity, line.stock_before, line.stock_after = (
@@ -302,6 +372,10 @@ def confirm_movement(
                     "change_id": change.pk,
                     "before": [ref.location_id, ref.sector_id],
                     "after": [location.pk, sector.pk if sector else None],
+                    **inventory_scope_changes(
+                        inventory_membership(ref.location_id, ref.sector_id),
+                        inventory_membership(location.pk, sector.pk if sector else None),
+                    ),
                 },
             )
         ref.current_stock = plan["after"]

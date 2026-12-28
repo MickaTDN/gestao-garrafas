@@ -14,6 +14,7 @@ from django.urls import reverse
 from playwright.sync_api import expect, sync_playwright
 
 from accounts.models import User
+from inventory import catalog
 from inventory.models import Location, Movement, Reference
 
 
@@ -320,7 +321,7 @@ class OperationalBrowserTests(StaticLiveServerTestCase):
     def inventory_flow(self, width):
         page = self.page("inventory", width)
         page.get_by_label("Âmbito", exact=True).select_option("full")
-        page.get_by_role("button", name="Preparar inventário completo", exact=True).click()
+        page.get_by_role("button", name="Preparar inventário", exact=True).click()
         first = page.locator(".operation-line").filter(has_text="Azul sintética operacional")
         second = page.locator(".operation-line").filter(has_text="Verde sintética operacional")
         first.locator("summary").click()
@@ -568,6 +569,122 @@ class OperationalBrowserTests(StaticLiveServerTestCase):
 
     def test_inventory_mobile(self):
         self.inventory_flow(390)
+
+    def test_inventory_by_location_keyboard_counts_zero_and_retries_after_lost_response(self):
+        self.database_call(lambda: Reference.objects.filter(pk=self.second.pk).update(current_stock=0))
+        page = self.page("inventory", 1366, service_workers="block")
+        page.get_by_label("Âmbito", exact=True).select_option("location")
+        page.get_by_label("Localização do inventário", exact=True).select_option(str(self.location.pk))
+        page.get_by_role("button", name="Preparar inventário", exact=True).press("Enter")
+        expect(page.get_by_text("0 / 2 referências contadas.", exact=False)).to_be_visible()
+        search = page.get_by_label("Pesquisar referência", exact=True)
+        search.fill(self.second.name)
+        match = page.get_by_role("link", name=f"Abrir contagem de {self.second.name}", exact=True)
+        match.press("Enter")
+        zero = page.locator(".operation-line").filter(has_text=self.second.name)
+        expect(zero.locator("summary")).to_be_focused()
+        zero.get_by_label("Garrafas soltas", exact=True).fill("0")
+        zero.get_by_role("button", name="Confirmar quantidade", exact=True).press("Enter")
+        expect(search).to_be_focused()
+        expect(zero.locator("summary")).to_contain_text("0 garrafas")
+        first = page.locator(".operation-line").filter(has_text=self.first.name)
+        first.locator("summary").press("Enter")
+        first.get_by_label("Garrafas soltas", exact=True).fill("13")
+        first.get_by_label("Motivo da diferença / transferência", exact=True).fill("Diferença física fictícia")
+        expect(first.locator(".line-difference")).to_have_text("-2")
+        expect(first.locator(".line-difference-equivalent")).to_have_text("(−2 un.)")
+        self.assert_responsive(page, 1366)
+        page.get_by_role("button", name="Guardar e conferir operação", exact=True).press("Enter")
+        page.wait_for_url("**/conferir/")
+        expect(page.get_by_text("2 contadas · 0 por contar", exact=False)).to_be_visible()
+        self.assert_responsive(page, 1366)
+        review_url = page.url
+        page.locator('input[name="confirm"]').press("Space")
+        posted = []
+
+        def drop_confirmation_response(route):
+            if route.request.method != "POST":
+                route.continue_()
+                return
+            posted.append(route.request.post_data)
+            self.assertEqual(route.fetch(max_redirects=0).status, 302)
+            route.abort()
+
+        page.route(review_url, drop_confirmation_response)
+        with page.expect_event("requestfailed", predicate=lambda request: request.method == "POST"):
+            page.get_by_role("button", name="Confirmar inventário", exact=True).press("Enter")
+        self.assertEqual(len(posted), 1)
+        response = page.request.post(review_url, data=posted[0], headers={
+            "Content-Type": "application/x-www-form-urlencoded", "Referer": review_url,
+        })
+        self.assertEqual(response.status, 200)
+        self.assertIn("Descarregar PDF guardado", response.text())
+        self.assertEqual(self.stocks(), [13, 0])
+        self.assertEqual(
+            self.database_call(lambda: Movement.objects.filter(kind="inventory", status="confirmed").count()), 1,
+        )
+
+    def test_inventory_reconciliation_marks_stale_counts_and_survives_lost_response(self):
+        page = self.page("inventory", 1366, service_workers="block")
+        page.get_by_label("Âmbito", exact=True).select_option("full")
+        page.get_by_role("button", name="Preparar inventário", exact=True).press("Enter")
+        for ref, count in ((self.first, "15"), (self.second, "5")):
+            row = page.locator(".operation-line").filter(has_text=ref.name)
+            row.locator("summary").press("Enter")
+            row.get_by_label("Garrafas soltas", exact=True).fill(count)
+            row.get_by_role("button", name="Confirmar quantidade", exact=True).press("Enter")
+        edit_url = page.url.split("?", 1)[0]
+
+        def mutate_catalogue():
+            for capacity in (8, 6):
+                catalog.save_reference(
+                    actor=self.admin, reference_id=self.first.pk,
+                    data={"name": self.first.name, "box_capacity": capacity, "location": self.location},
+                )
+            catalog.save_reference(actor=self.admin, data={
+                "name": "Nova garrafa de reconciliação fictícia", "location": self.location,
+            })
+
+        self.database_call(mutate_catalogue)
+        page.goto(edit_url)
+        page.get_by_label("Pesquisar referência", exact=True).fill(self.first.name)
+        stale = page.get_by_role("link", name=f"Abrir contagem de {self.first.name}", exact=True)
+        expect(stale).to_contain_text("Contagem desatualizada")
+        expect(stale).not_to_contain_text("Contagem conferida")
+        self.assert_responsive(page, 1366)
+        page.get_by_role("link", name="Rever reconciliação do âmbito").press("Enter")
+        page.wait_for_url("**/reconciliar-ambito/")
+        preview_url = page.url
+        expect(page.get_by_text("Contagens preservadas", exact=True).locator("xpath=following-sibling::dd[1]")).to_have_text("1")
+        expect(page.get_by_text("Contagens invalidadas", exact=True).locator("xpath=following-sibling::dd[1]")).to_have_text("1")
+        self.assert_responsive(page, 1366)
+        page.get_by_label("Confirmo a reconciliação do âmbito deste inventário").press("Space")
+        posted = []
+
+        def drop_confirmation_response(route):
+            if route.request.method != "POST":
+                route.continue_()
+                return
+            posted.append(route.request.post_data)
+            self.assertEqual(route.fetch(max_redirects=0).status, 302)
+            route.abort()
+
+        page.route(preview_url, drop_confirmation_response)
+        with page.expect_event("requestfailed", predicate=lambda req: req.method == "POST"):
+            page.get_by_role("button", name="Reconciliar âmbito").press("Enter")
+        self.assertEqual(len(posted), 1)
+        response = page.request.post(preview_url, data=posted[0], headers={
+            "Content-Type": "application/x-www-form-urlencoded", "Referer": preview_url,
+        })
+        self.assertEqual(response.status, 200)
+        self.assertIn("1 / 3 referências contadas", response.text())
+        page.goto(edit_url)
+        expect(page.locator(".operation-line summary").filter(has_text="Ainda não contado")).to_have_count(2)
+        self.assert_responsive(page, 1366)
+        self.assertEqual(self.database_call(
+            lambda: Movement.objects.get().audit_events.filter(action="movement.inventory_reconciled").count()
+        ), 1)
+        self.assertEqual(self.stocks(), [0, 15, 5])
 
     def sector_and_new_reference_flow(self, width):
         from inventory.models import Sector
@@ -826,7 +943,7 @@ class OperationalBrowserTests(StaticLiveServerTestCase):
         self.assertNotIn(self.location.name, results.inner_text())
         if full:
             page.get_by_label("Âmbito", exact=True).select_option("full")
-            page.get_by_role("button", name="Preparar inventário completo", exact=True).click()
+            page.get_by_role("button", name="Preparar inventário", exact=True).click()
             self.assertEqual(page.locator("details.operation-line[open]").count(), 0)
             first = page.locator(".operation-line").filter(has_text=self.first.name)
             second = page.locator(".operation-line").filter(has_text=self.second.name)

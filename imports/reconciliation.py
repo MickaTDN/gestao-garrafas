@@ -287,6 +287,8 @@ def build_preview(batch_id, resolutions, *, actor):
 
 @transaction.atomic
 def publish_preview(preview_id, *, actor, confirmation_token):
+    from inventory.catalog import inventory_membership, inventory_scope_changes
+
     require_administrator(actor)
     # The catalogue writer uses this same lock: no concurrent create can race
     # the empty-catalogue check while the initial migration is being published.
@@ -410,5 +412,9 @@ def publish_preview(preview_id, *, actor, confirmation_token):
     AuditEvent.objects.create(actor=actor, action="import.published", details={
         "preview_id": str(preview.pk), "reconciliation_digest": preview.reconciliation_digest,
         "reference_count": len(groups), "total_stock": total,
+        **inventory_scope_changes(set(), {
+            key for reference in references.values()
+            for key in inventory_membership(reference.location_id, reference.sector_id)
+        }),
     })
     return report

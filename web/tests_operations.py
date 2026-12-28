@@ -523,17 +523,19 @@ class OperationWebTests(TestCase):
         response = self.client.post(start_url, data)
         self.assertEqual(response.status_code, 302)
         draft = Movement.objects.get(inventory_scope="full")
-        self.assertEqual(draft.lines.count(), 65)
-        self.assertEqual(draft.lines.filter(counted_quantity__isnull=True).count(), 65)
+        self.assertEqual(draft.lines.count(), 67)
+        self.assertEqual(draft.lines.filter(counted_quantity__isnull=True).count(), 67)
+        self.assertTrue(draft.lines.filter(reference=self.ref).exists())
+        self.assertTrue(draft.lines.filter(reference=self.unknown).exists())
         url = reverse("web:operation-edit", args=[draft.pk])
         response = self.client.get(url, {"page": 2})
         self.assertEqual(len(response.context["pairs"]), 30)
-        self.assertContains(response, "0 / 65 referências contadas")
+        self.assertContains(response, "0 / 67 referências contadas")
         data = self.payload(response)
         data["form-0-units"] = 0
         self.assertEqual(self.client.post(url + "?page=2", data).status_code, 302)
         self.assertEqual(draft.lines.filter(counted_quantity=0).count(), 1)
-        self.assertEqual(draft.lines.filter(counted_quantity__isnull=True).count(), 64)
+        self.assertEqual(draft.lines.filter(counted_quantity__isnull=True).count(), 66)
 
     def test_stock_conflict_during_count_post_and_after_review_requires_new_conference(self):
         draft = self.draft("inventory")

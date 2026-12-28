@@ -20,14 +20,32 @@ class StartForm(OperationForm):
     inventory_scope = forms.ChoiceField(
         label="Âmbito",
         choices=[
-            ("partial", "Parcial — selecionar referências"),
-            ("full", "Completo — todas as referências ativas abrangidas"),
+            ("partial", "Parcial por referência"),
+            ("location", "Parcial por localização"),
+            ("full", "Completo — todas as referências ativas"),
         ],
         required=False,
+    )
+    scope_location = forms.ModelChoiceField(
+        label="Localização do inventário", queryset=Location.objects.filter(active=True), required=False,
+    )
+    scope_sector = forms.ModelChoiceField(
+        label="Setor do inventário", queryset=Sector.objects.filter(active=True).select_related("location"),
+        required=False, widget=SectorSelect,
     )
     reason = forms.CharField(
         label="Motivo da correção", required=False, widget=forms.Textarea(attrs={"rows": 2})
     )
+
+    def clean(self):
+        data = super().clean()
+        if data.get("inventory_scope") == "location":
+            location, sector = data.get("scope_location"), data.get("scope_sector")
+            if not location:
+                self.add_error("scope_location", "Escolha a localização do inventário.")
+            if sector and location and sector.location_id != location.pk:
+                self.add_error("scope_sector", "O setor não pertence à localização escolhida.")
+        return data
 
 
 class OperationSearchForm(OperationForm):
@@ -107,7 +125,7 @@ class LineForm(OperationForm):
     )
     remove = forms.BooleanField(label="Remover esta linha", required=False)
 
-    def __init__(self, *args, inventory=False, **kwargs):
+    def __init__(self, *args, inventory=False, can_transfer=False, **kwargs):
         super().__init__(*args, **kwargs)
         if self.is_bound and self.data.get("action") in {
             action + str(self.data.get(self.add_prefix("id"), ""))
@@ -117,7 +135,7 @@ class LineForm(OperationForm):
             self.data[self.add_prefix("boxes")] = ""
             self.data[self.add_prefix("units")] = ""
         if inventory:
-            self.fields["target_location"].required = True
+            self.fields["target_location"].required = can_transfer
             self.fields["target_sector"].queryset = ordered_sectors(
                 Sector.objects.select_related("location")
             )

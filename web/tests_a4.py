@@ -178,7 +178,7 @@ class InventoryWorklistTests(TestCase):
         )
         line.refresh_from_db()
         self.assertIsNone(line.counted_quantity)
-        self.assertEqual(draft.lines.count(), 3)
+        self.assertEqual(draft.lines.count(), Reference.objects.filter(active=True).count())
         self.assertContains(self.client.get(url), "Ainda não contado")
         self.assertEqual(Reference.objects.get(pk=self.first.pk).current_stock, 12)
 

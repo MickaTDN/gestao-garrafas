@@ -3,7 +3,7 @@
 <h2>Resultados da pesquisa</h2>
 {% for reference in refs_page %}
 {% if movement.kind == 'inventory' and reference.count_line_id %}
-<a class="btn secondary reference-choice inventory-choice" href="{{ reference.count_url }}" data-open-line="{{ reference.count_line_id }}" aria-label="Abrir contagem de {{ reference.name }}"><strong>{{ reference.name }}</strong><span class="inventory-position">{% if filter_location_id != reference.location_id %}{{ reference.location.name }} · {% endif %}{{ reference.sector.name|default:'Sem setor definido' }}</span><small>{{ reference.count_status }}{% if reference.count_checked %} · Contagem conferida{% endif %}</small></a>
+<a class="btn secondary reference-choice inventory-choice" href="{{ reference.count_url }}" data-open-line="{{ reference.count_line_id }}" aria-label="Abrir contagem de {{ reference.name }}"><strong>{{ reference.name }}</strong><span class="inventory-position">{% if filter_location_id != reference.location_id %}{{ reference.location.name }} · {% endif %}{{ reference.sector.name|default:'Sem setor definido' }}</span><small>{{ reference.count_status }}{% if reference.count_stale %} · Contagem desatualizada — verifique novamente{% elif reference.count_checked %} · Contagem conferida{% elif reference.count_has_value %} · Contagem registada{% endif %}</small></a>
 {% elif reference.operation_line_id and reference.active %}
 <a class="btn secondary reference-choice" href="{{ reference.operation_line_url }}" data-open-line="{{ reference.operation_line_id }}"><strong>{{ reference.name }}</strong><small>Ir para a linha existente</small></a>
 {% elif reference.active %}

@@ -19,6 +19,26 @@ def catalogue_lock():
             cursor.execute("SELECT pg_advisory_xact_lock(%s)", [73194621])
 
 
+def inventory_scope_key(location_id=None, sector_id=None):
+    if sector_id is not None:
+        return f"sector:{location_id}:{sector_id}"
+    return f"location:{location_id}" if location_id is not None else "full"
+
+
+def inventory_membership(location_id, sector_id, *, active=True):
+    if not active:
+        return set()
+    keys = {"full", inventory_scope_key(location_id)}
+    if sector_id is not None:
+        keys.add(inventory_scope_key(location_id, sector_id))
+    return keys
+
+
+def inventory_scope_changes(before, after):
+    changed = before ^ after
+    return {"inventory_scopes": dict.fromkeys(sorted(changed), True)} if changed else {}
+
+
 def _name(value):
     value = " ".join(value.split())
     if not value:
@@ -112,10 +132,16 @@ def save_reference(*, actor, data, reference_id=None):
     if data.get("alert_enabled") and reference.minimum is None:
         raise ValidationError({"minimum": "Defina o mínimo para ativar este alerta."})
     reference.full_clean()
+    membership = inventory_membership(reference.location_id, reference.sector_id, active=reference.active)
     if before is None:
         reference.save()
+        previous_membership = set()
     else:
-        reference.save(update_fields=["name", "box_capacity", "location", "sector", "minimum"])
+        relevant = ("box_capacity", "location_id", "sector_id")
+        previous_membership = inventory_membership(before["location_id"], before["sector_id"], active=before["active"])
+        if any(before[field] != getattr(reference, field) for field in relevant):
+            reference.stock_version += 1
+        reference.save(update_fields=["name", "box_capacity", "location", "sector", "minimum", "stock_version"])
         if (before["location_id"], before["sector_id"]) != (
             reference.location_id,
             reference.sector_id,
@@ -133,7 +159,7 @@ def save_reference(*, actor, data, reference_id=None):
         actor=actor,
         action="reference.created" if before is None else "reference.updated",
         reference=reference,
-        details={"before": before, "after": _reference_state(reference)},
+        details={"before": before, "after": _reference_state(reference), **inventory_scope_changes(previous_membership, membership)},
     )
     return reference
 
@@ -150,12 +176,14 @@ def set_reference_active(*, actor, reference_id, active):
     if reference.active != active:
         before = reference.active
         reference.active = active
-        reference.save(update_fields=["active"])
+        reference.stock_version += 1
+        reference.save(update_fields=["active", "stock_version"])
+        membership = inventory_membership(reference.location_id, reference.sector_id)
         AuditEvent.objects.create(
             actor=actor,
             action="reference.state_changed",
             reference=reference,
-            details={"before": before, "after": active},
+            details={"before": before, "after": active, **inventory_scope_changes(set(), membership)},
         )
     return reference
 
