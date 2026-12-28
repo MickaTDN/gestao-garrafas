@@ -1,6 +1,7 @@
 import secrets
 from datetime import datetime, time, timedelta
 from html.parser import HTMLParser
+from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.test import Client, TestCase
@@ -118,10 +119,19 @@ class A2WebTests(TestCase):
         self.assertEqual(self.client.post(url, data).status_code, 400)
         self.assertFalse(Movement.objects.exists())
         draft = self.new()
+        line = draft.lines.get()
+        self.assertEqual(self.edit(draft, **{"form-0-units": 3, "action": f"check:{line.pk}"}).status_code, 302)
+        line.refresh_from_db()
+        self.assertEqual((line.units, line.quantity, line.quantity_checked), (3, 3, True))
         self.assertEqual(
-            self.edit(draft, action=f"add:{self.ref.pk}", search_q=self.ref.name).status_code, 400
+            self.edit(draft, action=f"add:{self.other.pk}", search_q=self.ref.name).status_code, 400
         )
-        self.assertEqual(draft.lines.count(), 1)
+        self.assertEqual(
+            self.edit(draft, action=f"add:{self.ref.pk}", search_q=self.ref.name).status_code, 302
+        )
+        retained = draft.lines.get()
+        self.assertEqual((retained.pk, retained.units, retained.quantity, retained.quantity_checked), (line.pk, 3, 3, True))
+        self.assertEqual(Reference.objects.get(pk=self.ref.pk).current_stock, 20)
 
     def test_addition_beyond_first_page_opens_new_line_and_search_preserves_page(self):
         existing = [self.ref] + [
@@ -260,13 +270,22 @@ class A2WebTests(TestCase):
         self.assertEqual(self.ref.current_stock, 18)
 
     def test_previous_day_http_confirmation_cannot_be_forged(self):
-        draft = self.new()
-        Movement.objects.filter(pk=draft.pk).update(
-            created_at=timezone.make_aware(
-                datetime.combine(timezone.localdate() - timedelta(days=1), time(12))
-            )
-        )
-        self.edit(
+        yesterday = timezone.localdate() - timedelta(days=1)
+        created_at = timezone.make_aware(datetime.combine(yesterday, time(12)))
+        with patch("django.utils.timezone.now", return_value=created_at):
+            draft = self.new()
+            self.assertEqual(self.edit(draft, **{"form-0-units": 2, "action": "review"}).status_code, 302)
+            draft.refresh_from_db()
+        old_token = draft.review_token
+        self.assertIsNotNone(old_token)
+        review = reverse("web:operation-review", args=[draft.pk])
+        post = {"token": old_token, "report_requested": "yes", "confirm": "on"}
+        response = self.client.post(review, post)
+        self.assertContains(response, "outro dia", status_code=400)
+        self.ref.refresh_from_db()
+        self.assertEqual(self.ref.current_stock, 20)
+        self.assertFalse(ReportNumber.objects.exists())
+        response = self.edit(
             draft,
             **{
                 "form-0-units": 2,
@@ -275,17 +294,24 @@ class A2WebTests(TestCase):
                 "date": timezone.localdate().isoformat(),
             },
         )
+        self.assertRedirects(response, review)
         draft.refresh_from_db()
-        response = self.client.get(reverse("web:operation-edit", args=[draft.pk]))
-        self.assertContains(response, "outro dia")
-        response = self.client.post(
-            reverse("web:operation-review", args=[draft.pk]),
-            {"token": draft.review_token, "report_requested": "yes", "confirm": "on"},
-        )
-        self.assertContains(response, "outro dia", status_code=400)
-        self.ref.refresh_from_db()
-        self.assertEqual(self.ref.current_stock, 20)
+        self.assertEqual((draft.created_at, draft.date), (created_at, yesterday))
+        self.assertIsNotNone(draft.review_token)
+        self.assertNotEqual(draft.review_token, old_token)
+        self.assertContains(self.client.post(review, post), "Reveja a operação", status_code=400)
         self.assertFalse(ReportNumber.objects.exists())
+        post["token"] = draft.review_token
+        detail = reverse("web:operation-detail", args=[draft.pk])
+        self.assertRedirects(self.client.post(review, post), detail)
+        self.assertRedirects(self.client.post(review, post), detail)
+        draft.refresh_from_db()
+        self.assertEqual((draft.created_at, draft.date, draft.status), (created_at, timezone.localdate(), "confirmed"))
+        self.assertEqual(draft.report_number.year, draft.date.year)
+        self.assertEqual(draft.audit_events.get(action="movement.entry_resumed").details["draft_date"], yesterday.isoformat())
+        self.assertEqual(draft.audit_events.filter(action="movement.confirmed").count(), 1)
+        self.assertEqual(ReportNumber.objects.count(), 1)
+        self.assertEqual(Reference.objects.get(pk=self.ref.pk).current_stock, 22)
 
     def test_admin_creates_profile_and_assigns_account_through_real_forms(self):
         response = self.client.post(
