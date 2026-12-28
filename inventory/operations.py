@@ -117,7 +117,8 @@ def save_draft(
     movement.person = (
         resolve_person(movement.draft_person_name) if movement.draft_person_name else None
     )
-    movement.date = header.get("date") or movement.date or timezone.localdate()
+    if not movement.local_entry:
+        movement.date = header.get("date") or movement.date or timezone.localdate()
     movement.reason = header.get("reason", movement.reason).strip()
     movement.report_requested = movement.kind == "exit" or bool(header.get("report_requested"))
     # Validation cannot be selected/forged by an edit request. Only review enables simple confirmation.
@@ -246,12 +247,27 @@ def review_draft(movement_id, *, actor, revision):
     plans = movement_plans(movement, lines, references)
     movement.review_token = uuid.uuid4()
     movement.review_snapshot = {str(pk): reference_state(ref) for pk, ref in references.items()}
+    review_day = timezone.localdate()
+    if movement.local_entry:
+        movement.review_snapshot["__official_date__"] = review_day.isoformat()
     from .proposals import snapshot
 
     proposals = snapshot(movement, actor=actor)
     if proposals:
         movement.review_snapshot["__proposals__"] = proposals
     movement.save()
+    if movement.local_entry and (
+        movement.date != review_day or timezone.localtime(movement.created_at).date() != review_day
+    ):
+        AuditEvent.objects.create(
+            actor=actor, movement=movement, action="movement.entry_resumed",
+            details={
+                "draft_date": movement.date.isoformat(),
+                "created_at": movement.created_at.isoformat(),
+                "review_date": review_day.isoformat(),
+                "revision": revision,
+            },
+        )
     AuditEvent.objects.create(
         actor=actor, movement=movement, action="movement.reviewed", details={"revision": revision}
     )

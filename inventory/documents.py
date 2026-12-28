@@ -174,7 +174,7 @@ def create_confirmation_documents(movement, *, actor, number, signature=None):
     signature_document = (
         store_document(movement, kind="signature", payload=signature) if signature else None
     )
-    if movement.kind in ("exit", "inventory") or movement.report_requested:
+    if signature_document or movement.kind == "inventory" or movement.report_requested:
         snapshot = report_snapshot(movement, actor=actor)
         snapshot.update(
             {

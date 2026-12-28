@@ -24,9 +24,9 @@
       }
       const difference = total === null ? null : form.dataset.kind === 'inventory' ? total - stock : total * (form.dataset.kind === 'exit' ? -1 : 1);
       const after = difference === null ? null : stock + difference;
-      const equivalent = after !== null && capacity ? ` (${Math.floor(after / capacity)} cx + ${after % capacity} un.)` : '';
+      const equivalent = after !== null && after >= 0 && capacity ? ` (${Math.floor(after / capacity)} cx + ${after % capacity} un.)` : '';
       line.querySelector('.line-total').textContent = total === null ? '—' : total;
-      line.querySelector('.line-after').textContent = after === null ? '—' : `${after} garrafas${equivalent}`;
+      line.querySelector('.line-after').textContent = after === null ? '—' : after < 0 ? 'Stock insuficiente' : `${after} garrafas${equivalent}`;
       line.querySelector('.line-difference').textContent = difference === null ? '—' : (difference > 0 ? '+' : '') + difference;
     };
     boxes.addEventListener('input', update);

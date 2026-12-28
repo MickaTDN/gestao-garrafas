@@ -1,3 +1,6 @@
+from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
+
 from django.contrib.auth import get_user_model
 from django.test import Client, TestCase
 from django.urls import reverse
@@ -7,6 +10,7 @@ from inventory import operations
 from inventory.documents import verified_bytes
 from inventory.models import AuditEvent, Location, Movement, Person, Reference, Sector
 from inventory.services import confirm_movement
+from tests.document_fixtures import signature_png
 
 
 class OperationWebTests(TestCase):
@@ -123,10 +127,45 @@ class OperationWebTests(TestCase):
             self.client.post(
                 url, {"token": draft.review_token, "confirm": "on", "report_requested": "yes"}
             ).status_code,
-            404,
+            302,
         )
         self.ref.refresh_from_db()
         self.assertEqual(self.ref.current_stock, 12)
+
+    def test_resume_entry_after_midnight_rechecks_permissions_and_uses_new_day(self):
+        profile = AccessProfile.objects.create(name="Entrada com retoma fictícia", capabilities=["entry"])
+        actor = get_user_model().objects.create_user(username="phase2-resume", role="custom", access_profile=profile)
+        before = datetime(2026, 12, 31, 23, 59, tzinfo=UTC)
+        with patch("django.utils.timezone.now", return_value=before):
+            self.client.force_login(actor)
+            draft = operations.create_draft(actor=actor, kind="entry", references=[self.ref])
+            self.post_edit(draft, **{"form-0-units": 2, "action": "review"})
+            draft.refresh_from_db()
+            old_token = draft.review_token
+        edit = reverse("web:operation-edit", args=[draft.pk])
+        review = reverse("web:operation-review", args=[draft.pk])
+        details = reverse("web:operation-detail", args=[draft.pk])
+        with patch("django.utils.timezone.now", return_value=before + timedelta(minutes=2)):
+            self.assertContains(self.client.get(edit), "Rascunho de 31/12/2026")
+            self.assertContains(self.client.post(review, {
+                "token": old_token, "confirm": "on", "report_requested": "no",
+            }), "de outro dia", status_code=400)
+            self.assertRedirects(self.post_edit(draft, action="review"), review)
+            draft.refresh_from_db()
+            body = {"token": draft.review_token, "confirm": "on", "report_requested": "no"}
+            self.assertNotEqual(draft.review_token, old_token)
+            profile.capabilities = ["stock_view"]
+            profile.save(update_fields=["capabilities"])
+            self.assertEqual(self.client.post(review, body).status_code, 403)
+            self.assertEqual(Reference.objects.get(pk=self.ref.pk).current_stock, 10)
+            profile.capabilities = ["entry"]
+            profile.save(update_fields=["capabilities"])
+            self.assertRedirects(self.client.post(review, body), details)
+            self.assertContains(self.client.get(details), "Registar nova entrada")
+        draft.refresh_from_db()
+        self.assertEqual(draft.created_at, before)
+        self.assertEqual(draft.date.isoformat(), "2027-01-01")
+        self.assertEqual(str(draft.report_number), "Mov-1/27")
 
     def test_exit_simple_and_signed_choices_require_valid_signature(self):
         draft = self.reviewed("exit")
@@ -144,12 +183,72 @@ class OperationWebTests(TestCase):
         self.assertEqual(rejected.status_code, 400)
         self.client.post(
             reverse("web:operation-review", args=[draft.pk]),
-            {"token": draft.review_token, "confirm": "on", "validation": "simple"},
+            {"token": draft.review_token, "confirm": "on", "validation": "simple", "report_requested": "yes"},
         )
         draft.refresh_from_db()
         self.assertEqual(draft.validation, "simple")
         self.assertTrue(draft.report_requested)
         self.assertTrue(draft.documents.filter(kind="pdf").exists())
+
+    def test_exit_waiver_is_explicit_and_replay_cannot_change_it(self):
+        draft = self.reviewed("exit")
+        url = reverse("web:operation-review", args=[draft.pk])
+        detail = reverse("web:operation-detail", args=[draft.pk])
+        base = {"token": draft.review_token, "confirm": "on", "validation": "simple"}
+        for forged in ({}, {"report_requested": "0"}, {"report_requested": "no", "validation": "import"},
+                       {"report_requested": "no", "validation": "signed", "signature_data": signature_png()},
+                       {"report_requested": "no", "signature_data": signature_png()}):
+            self.assertEqual(self.client.post(url, {**base, **forged}).status_code, 400)
+        self.assertEqual(Reference.objects.get(pk=self.ref.pk).current_stock, 10)
+        result = self.client.post(url, {**base, "report_requested": "no", "exit_pdf_waived": "false"})
+        self.assertRedirects(result, detail)
+        self.assertRedirects(self.client.post(url, {**base, "report_requested": "yes"}), detail)
+        draft.refresh_from_db()
+        self.assertTrue(draft.exit_pdf_waived)
+        self.assertIsNone(draft.report_number.document_id)
+        self.assertContains(self.client.get(detail), "PDF dispensado na confirmação.")
+        self.assertEqual(Reference.objects.get(pk=self.ref.pk).current_stock, 8)
+
+    def test_exit_insufficient_quantity_keeps_other_line_and_can_be_corrected(self):
+        draft = self.draft("exit")
+        self.post_edit(draft, add_reference=self.unknown.pk)
+        ref_line = draft.lines.get(reference=self.ref)
+        unknown_line = draft.lines.get(reference=self.unknown)
+        count = {f"form-{i}-units": 1 for i in range(2)}
+        self.post_edit(draft, **count)
+        draft.refresh_from_db()
+        bad = self.post_edit(draft, **{"form-0-units": 11, "action": f"check:{ref_line.pk}"})
+        self.assertContains(bad, "Stock insuficiente", status_code=400)
+        unknown_line.refresh_from_db()
+        self.assertEqual(unknown_line.units, 1)
+        ok = self.post_edit(draft, **{"form-0-units": 3, "action": f"check:{ref_line.pk}"})
+        self.assertEqual(ok.status_code, 302)
+        ref_line.refresh_from_db()
+        self.assertTrue(ref_line.quantity_checked)
+        self.assertEqual(ref_line.units, 3)
+
+    def test_existing_entry_selection_links_back_and_proposal_cancel_creates_nothing(self):
+        draft = self.draft()
+        edit = reverse("web:operation-edit", args=[draft.pk])
+        result = self.client.get(edit, {"q": self.ref.code, "partial": "references"})
+        self.assertContains(result, "Ir para a linha existente")
+        self.assertContains(result, f'data-open-line="{draft.lines.get().pk}"')
+        self.assertNotContains(result, f'value="add:{self.ref.pk}"')
+        data = self.payload(self.client.get(edit))
+        self.client.post(edit, {**data, "add_reference": self.ref.pk})
+        self.assertEqual(draft.lines.count(), 1)
+        draft.refresh_from_db()
+        proposal = reverse("web:operation-reference", args=[draft.pk])
+        response = self.client.post(proposal, {
+            "name": "Proposta sintética cancelada", "location": self.location.pk,
+            "box_capacity": 6, "revision": draft.revision, "units": 2,
+        })
+        self.assertRedirects(response, edit)
+        draft.refresh_from_db()
+        cancel = reverse("web:operation-cancel", args=[draft.pk])
+        self.client.post(cancel, {"revision": draft.revision, "confirm": "yes"})
+        self.assertFalse(Reference.objects.filter(name="Proposta sintética cancelada").exists())
+        self.assertEqual(Reference.objects.get(pk=self.ref.pk).current_stock, 10)
 
     def test_forged_stock_quantity_status_kind_actor_and_line_totals_ignored(self):
         draft = self.draft()
@@ -592,7 +691,7 @@ class OperationWebTests(TestCase):
         self.assertFalse(AuditEvent.objects.exists())
         self.assertFalse(Person.objects.exists())
 
-    def test_entry_exit_search_only_name_ignores_forged_location_and_sector_filters(self):
+    def test_entry_exit_search_by_name_or_code_ignores_forged_location_and_sector_filters(self):
         for kind in ("entry", "exit"):
             url = reverse(f"web:{kind}")
             response = self.client.get(
@@ -603,7 +702,7 @@ class OperationWebTests(TestCase):
             self.assertNotContains(response, 'name="sector"')
             self.assertNotContains(response, self.ref.code)
             self.assertEqual(
-                self.client.get(url, {"q": self.ref.code}).context["refs_page"].paginator.count, 0
+                self.client.get(url, {"q": self.ref.code}).context["refs_page"].paginator.count, 1
             )
 
     def test_form_order_and_normal_observations_correction_reason_separate(self):
@@ -637,7 +736,7 @@ class OperationWebTests(TestCase):
         self.client.post(url, {"reason": ""})
         self.assertFalse(Movement.objects.filter(correction_of=original).exists())
 
-    def test_operation_review_three_columns_and_box_breakdown_matches_pdf(self):
+    def test_operation_review_shows_previous_stock_and_box_breakdown_matches_pdf(self):
         import io
 
         from pypdf import PdfReader
@@ -666,7 +765,8 @@ class OperationWebTests(TestCase):
                 )
                 self.assertContains(response, "1 caixa + " + str(units) + " garrafas")
                 self.assertContains(response, final)
-                for hidden in ("Stock anterior", "Variação", "Capacidade", self.ref.code):
+                self.assertContains(response, "Stock anterior</th>")
+                for hidden in ("Variação", "Capacidade", self.ref.code):
                     self.assertNotContains(response, hidden)
                 confirmed = confirm_movement(
                     draft.pk,

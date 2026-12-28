@@ -8,6 +8,8 @@ from django.core import signing
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.paginator import Paginator
 from django.db import transaction
+from django.db.models import Q
+from django.http import Http404
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils import timezone
@@ -38,14 +40,17 @@ from .views import _page, operation_required, permission_required
 def _own(request, pk):
     movement = get_object_or_404(Movement, pk=pk, created_by=request.user, workflow_version=1)
     if movement.status != "draft":
-        from django.http import Http404
-
         raise Http404
     owned_draft(movement, request.user)
     return movement
 
 
 def _expired(movement):
+    if movement.local_entry:
+        return bool(
+            movement.review_token
+            and movement.review_snapshot.get("__official_date__") != timezone.localdate().isoformat()
+        )
     return bool(
         movement.pk
         and (
@@ -84,8 +89,9 @@ def _catalogue(request, kind, *, for_counts=False):
         data = form.cleaned_data
         if name_only and not data["q"]:
             refs = refs.none()
-        if data["q"]:
-            refs = refs.filter(name__icontains=data["q"])
+        if term := data["q"]:
+            match = Q(name__icontains=term)
+            refs = refs.filter(match | Q(code__icontains=term) if name_only else match)
         if data.get("location"):
             refs = refs.filter(location=data["location"])
         if data.get("sector"):
@@ -346,6 +352,20 @@ def _initial(movement, lines):
     ]
 
 
+def _saved_summary(movement, lines):
+    if movement.kind == "inventory":
+        return []
+    entries = [
+        (name, abs(quantity) if quantity is not None else None, capacity)
+        for name, quantity, capacity in lines.values_list("reference__name", "quantity", "box_capacity")
+    ]
+    for proposal in movement.source_metadata.get("reference_proposals", []):
+        capacity = proposal["box_capacity"]
+        total = (proposal["boxes"] or 0) * (capacity or 0) + (proposal["units"] or 0)
+        entries.append((proposal["proposal"]["name"], total, capacity))
+    return entries
+
+
 @operation_required
 @require_http_methods(["GET", "POST"])
 def edit(request, pk):
@@ -389,11 +409,20 @@ def edit(request, pk):
         form_kwargs={"inventory": movement.kind == "inventory"},
     )
     filter_form, refs = _catalogue(request, movement.kind)
-    if movement.kind != "inventory":
-        refs = refs.exclude(pk__in=movement.lines.values_list("reference_id", flat=True))
     if movement.correction_of_id:
         refs = refs.filter(movement_lines__movement_id=movement.correction_of_id).distinct()
     refs_page = Paginator(refs, 20).get_page(request.GET.get("ref_page"))
+    if movement.kind != "inventory":
+        choices = {ref.pk: ref for ref in refs_page}
+        for index, (reference_id, line_id) in enumerate(line_query.values_list("reference_id", "pk")):
+            if ref := choices.get(reference_id):
+                ref.operation_line_id = line_id
+                ref.operation_line_url = (
+                    reverse("web:operation-edit", args=[pk])
+                    + f"?page={index // 30 + 1}&focus={line_id}#inventory-line-{line_id}"
+                )
+        if request.method == "GET" and request.GET.get("focus_search") == "1":
+            filter_form.fields["q"].widget.attrs["autofocus"] = True
     if request.method == "GET" and request.GET.get("partial") == "references":
         return _search_results(request, movement, refs_page, filter_form)
     if request.method == "POST" and header.is_valid() and formset.is_valid():
@@ -479,6 +508,8 @@ def edit(request, pk):
                 operations.review_draft(pk, actor=request.user, revision=movement.revision)
                 return redirect("web:operation-review", pk=pk)
             messages.success(request, "Operação guardada. O stock permanece inalterado.")
+            if check_ids and movement.kind != "inventory":
+                return redirect(reverse("web:operation-edit", args=[pk]) + f"?page={lines_page.number}&focus_search=1")
             if add_ids:
                 # Bring the newly selected reference into view even beyond page 1.
                 selected = movement.lines.order_by("reference__name", "pk")
@@ -519,6 +550,7 @@ def edit(request, pk):
     params.pop("page", None)
     ref_params = request.GET.copy()
     ref_params.pop("ref_page", None)
+    summary = _saved_summary(movement, line_query)
     return render(
         request,
         "web/operations/edit.html",
@@ -526,6 +558,9 @@ def edit(request, pk):
             "section": movement.kind,
             "movement": movement,
             "expired": _expired(movement),
+            "resuming_entry": movement.local_entry and movement.date != timezone.localdate(),
+            "saved_summary": summary,
+            "saved_total": sum(quantity or 0 for _, quantity, _ in summary),
             "header": header,
             "formset": formset,
             "pairs": pairs,
@@ -547,12 +582,28 @@ def edit(request, pk):
     )
 
 
+def _confirmed_retry(request, pk):
+    if request.method != "POST" or request.POST.get("confirm") != "on":
+        return None
+    movement = Movement.objects.filter(
+        pk=pk, created_by=request.user, workflow_version=1, status="confirmed",
+    ).first()
+    if movement and movement.review_token and str(movement.review_token) == request.POST.get("token"):
+        require_operation(request.user, movement.kind)
+        return redirect("web:operation-detail", pk=pk)
+    return None
+
+
 @operation_required
 @require_http_methods(["GET", "POST"])
 @sensitive_post_parameters("signature_data")
 def review(request, pk):
     try:
         movement = _own(request, pk)
+    except Http404:
+        if response := _confirmed_retry(request, pk):
+            return response
+        raise
     except ValidationError:
         return redirect("web:drafts")
     if not movement.review_token:
@@ -563,15 +614,9 @@ def review(request, pk):
     ).order_by("reference__name", "pk"))
     _require_entry_draft_visibility(request, movement)
     form = ReviewForm(
-        request.POST if request.method == "POST" else None, initial={"token": movement.review_token}
+        request.POST if request.method == "POST" else None,
+        initial={"token": movement.review_token}, kind=movement.kind,
     )
-    if movement.kind != "entry":
-        form.fields.pop("report_requested")
-    if movement.kind not in ("exit", "inventory"):
-        form.fields.pop("validation")
-        form.fields.pop("signature_data")
-    elif movement.kind == "inventory":
-        form.fields["validation"].label = "Validação do inventário"
     if request.method == "POST" and form.is_valid():
         try:
             confirmed = confirm_movement(
@@ -585,6 +630,8 @@ def review(request, pk):
                 signature_data=form.cleaned_data.get("signature_data"),
             )
         except ValidationError as error:
+            if response := _confirmed_retry(request, pk):
+                return response
             _require_entry_draft_visibility(request, movement)
             _errors(form, error)
         else:
@@ -621,6 +668,7 @@ def review(request, pk):
                 else stock_quantity(before + quantity, line.box_capacity),
             }
         )
+    proposals = movement.review_snapshot.get("__proposals__", [])
     return render(
         request,
         "web/operations/review.html",
@@ -628,10 +676,14 @@ def review(request, pk):
             "section": movement.kind,
             "movement": movement,
             "expired": _expired(movement),
+            "official_date": timezone.localdate() if movement.local_entry else movement.date,
             "form": form,
             "plans": plans,
             "stale_review": stale_review,
-            "reference_proposals": movement.review_snapshot.get("__proposals__", []),
+            "reference_proposals": proposals,
+            "total_references": len(plans) + len(proposals),
+            "total_bottles": sum(abs(plan["quantity"]) for plan in plans if plan["quantity"] is not None)
+            + sum(proposal["total"] for proposal in proposals),
         },
         status=400 if request.method == "POST" else 200,
     )

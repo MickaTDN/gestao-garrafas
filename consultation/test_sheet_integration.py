@@ -87,14 +87,14 @@ class IntegratedSheetTests(IntegratedFixtures, TestCase):
             "inventory.documents.render_pdf", side_effect=RuntimeError("Synthetic PDF failure")
         ):
             with self.assertRaises(RuntimeError):
-                self.confirm(sheet, review)
+                self.confirm(sheet, review, report_requested=True)
         self.ref.refresh_from_db()
         self.assertEqual(self.ref.current_stock, 12)
         for model in (Movement, ReportNumber, Document):
             self.assertFalse(model.objects.exists())
         self.assertEqual(bytes(SheetReceipt.objects.get().original), raw)
         self.assertEqual(self.wifi(raw)["outcome"], "duplicate")
-        self.assertEqual(self.confirm(sheet, review).status, "confirmed")
+        self.assertEqual(self.confirm(sheet, review, report_requested=True).status, "confirmed")
 
     def test_cross_transport_conflict_and_rejection_never_reopen_or_overwrite_original(self):
         raw = self.packet()

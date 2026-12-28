@@ -24,8 +24,10 @@ def signature_png(*, blank=False, size=(600, 200)):
 
 
 def confirmed_operation(
-    actor, reference, *, kind="exit", units=2, report=False, signed=False, location=None
+    actor, reference, *, kind="exit", units=2, report=None, signed=False, location=None
 ):
+    if report is None:
+        report = kind == "exit"
     draft = operations.create_draft(actor=actor, kind=kind, references=[reference])
     line = draft.lines.get()
     draft = operations.save_draft(

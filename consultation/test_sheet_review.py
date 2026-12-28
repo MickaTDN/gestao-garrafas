@@ -38,13 +38,13 @@ class ReviewFixtures(SheetFixtures):
         return review_sheet(sheet.pk, actor=self.admin, sequence=sequence, **kwargs)[0]
 
     def confirm(self, sheet, review, **kwargs):
+        kwargs.setdefault("report_requested", False)
         return confirm_sheet(
             sheet.pk,
             actor=self.admin,
             sequence=review.sequence,
             token=review.data["token"],
             confirmed=True,
-            report_requested=False,
             **kwargs,
         )
 
@@ -114,9 +114,9 @@ class PendingReviewTests(ReviewFixtures, TestCase):
         review = self.confer(sheet)
         with self.assertRaises(ValidationError):
             self.confirm(
-                sheet, review, validation="signed", signature_data="data:image/png;base64,AAAA"
+                sheet, review, validation="signed", signature_data="data:image/png;base64,AAAA", report_requested=True,
             )
-        movement = self.confirm(sheet, review, validation="signed", signature_data=signature_png())
+        movement = self.confirm(sheet, review, validation="signed", signature_data=signature_png(), report_requested=True)
         self.assertTrue(movement.report_requested)
         self.assertEqual(movement.documents.filter(kind="signature").count(), 1)
         document = movement.report_number.document
@@ -127,6 +127,32 @@ class PendingReviewTests(ReviewFixtures, TestCase):
         )
         self.ref.refresh_from_db()
         self.assertEqual(self.ref.current_stock, 4)
+
+    def test_external_simple_exit_waiver_retains_provenance_and_replay_is_idempotent(self):
+        sheet = self.received("exit")
+        review = self.confer(sheet)
+        self.client.force_login(self.admin)
+        url = reverse("web:sheet-process", args=[sheet.pk])
+        data = {
+            "action": "confirm", "sequence": review.sequence, "token": review.data["token"],
+            "confirm": "on", "validation": "simple",
+        }
+        self.assertEqual(self.client.post(url, data).status_code, 400)
+        self.assertEqual(self.client.post(url, {
+            **data, "report_requested": "no", "validation": "signed", "signature_data": signature_png(),
+        }).status_code, 400)
+        self.assertFalse(Movement.objects.exists())
+        self.assertEqual(self.client.post(url, {**data, "report_requested": "no"}).status_code, 302)
+        receive_sheet(self.packet(sheet.payload), actor=self.admin)
+        self.assertEqual(self.client.post(url, {**data, "report_requested": "yes"}).status_code, 302)
+        movement = Movement.objects.get()
+        self.assertTrue(movement.exit_pdf_waived)
+        self.assertIsNone(movement.report_number.document_id)
+        self.assertEqual(movement.source_metadata["physical_date"], sheet.payload["physical_date"])
+        self.assertEqual(movement.source_metadata["source_id"], str(sheet.source_id))
+        self.assertEqual(movement.source_metadata["device_id"], str(sheet.device_id))
+        self.assertEqual(Reference.objects.get(pk=self.ref.pk).current_stock, 4)
+        self.assertEqual(sheet.actions.filter(kind="confirmed").count(), 1)
 
     def test_rejection_requires_reason_is_terminal_and_preserves_history(self):
         sheet = self.received()
@@ -257,14 +283,14 @@ class PendingReviewTests(ReviewFixtures, TestCase):
             "inventory.documents.render_pdf", side_effect=RuntimeError("synthetic PDF error")
         ):
             with self.assertRaises(RuntimeError):
-                self.confirm(sheet, review)
+                self.confirm(sheet, review, report_requested=True)
         self.ref.refresh_from_db()
         self.assertEqual(self.ref.current_stock, 12)
         for model in (Movement, Person, Document, ReportNumber, ReportSequence):
             self.assertEqual(model.objects.count(), 0)
         self.assertEqual(sheet.actions.count(), 1)
         self.assertTrue(AuditEvent.objects.filter(action="sheets.confirmation_failed").exists())
-        result = self.confirm(sheet, review)
+        result = self.confirm(sheet, review, report_requested=True)
         self.assertEqual(result.report_number.number, 1)
 
     def test_failure_recording_final_decision_rolls_back_already_rendered_pdf_and_stock(self):
@@ -274,7 +300,7 @@ class PendingReviewTests(ReviewFixtures, TestCase):
             "consultation.review._record", side_effect=RuntimeError("synthetic decision failure")
         ):
             with self.assertRaises(RuntimeError):
-                self.confirm(sheet, review)
+                self.confirm(sheet, review, report_requested=True)
         self.assertFalse(Movement.objects.exists())
         self.assertFalse(Document.objects.exists())
         self.ref.refresh_from_db()

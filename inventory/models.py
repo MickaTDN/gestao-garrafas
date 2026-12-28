@@ -203,6 +203,7 @@ class Movement(models.Model):
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True, related_name="movements")
     created_at = models.DateTimeField(default=timezone.now, editable=False)
     report_requested = models.BooleanField(default=False)
+    exit_pdf_waived = models.BooleanField(default=False, editable=False)
     validation = models.CharField(max_length=15, choices=Validation, blank=True)
     reason = models.TextField(blank=True)
     correction_of = models.ForeignKey("self", on_delete=models.PROTECT, null=True, blank=True, related_name="corrections")
@@ -242,6 +243,13 @@ class Movement(models.Model):
 
     def __str__(self):
         return f"{self.display_number} · {self.get_kind_display()}"
+
+    @property
+    def local_entry(self):
+        return (
+            self.workflow_version == 1 and self.kind == self.Kind.ENTRY
+            and "pending_sheet_id" not in self.source_metadata
+        )
 
     @property
     def display_number(self):

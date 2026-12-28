@@ -150,7 +150,7 @@ class ReviewForm(OperationForm):
         label="Conferi todas as referências e quantidades e confirmo esta operação."
     )
     report_requested = forms.TypedChoiceField(
-        label="Pretende gerar e guardar o relatório PDF desta entrada?",
+        label="Pretende gerar e guardar o relatório PDF?",
         choices=[("", "Escolha uma opção"), ("yes", "Sim"), ("no", "Não")],
         coerce=lambda value: value == "yes",
     )
@@ -163,5 +163,20 @@ class ReviewForm(OperationForm):
     )
     signature_data = forms.CharField(required=False, max_length=350000, widget=forms.HiddenInput)
 
+    def __init__(self, *args, kind, **kwargs):
+        super().__init__(*args, **kwargs)
+        if kind == "entry":
+            self.fields.pop("validation")
+            self.fields.pop("signature_data")
+        elif kind == "inventory":
+            self.fields.pop("report_requested")
+            self.fields["validation"].label = "Validação do inventário"
+
     def clean_validation(self):
         return self.cleaned_data.get("validation") or "simple"
+
+    def clean(self):
+        data = super().clean()
+        if data.get("validation") == "signed" and data.get("report_requested") is False:
+            self.add_error("report_requested", "Uma saída com assinatura desenhada exige PDF.")
+        return data
