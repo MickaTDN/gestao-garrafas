@@ -92,15 +92,17 @@ class OperationTests(TestCase):
         self.assertIsNone(line.boxes)
         self.assertIsNone(line.box_capacity)
 
-    def test_exit_single_reference_requires_simple_review_and_mandatory_report(self):
+    def test_exit_single_reference_can_explicitly_waive_the_pdf_by_simple_review(self):
         draft = self.fill(self.draft("exit"), [(1, 2)])
         self.confirm(draft)
         draft.refresh_from_db()
         self.assertEqual(
             (self.stock(), draft.validation, draft.lines.get().quantity), (12, "simple", -8)
         )
-        self.assertTrue(draft.report_requested)
-        self.assertTrue(draft.documents.filter(kind="pdf").exists())
+        self.assertFalse(draft.report_requested)
+        self.assertTrue(draft.exit_pdf_waived)
+        self.assertIsNone(draft.report_number.document_id)
+        self.assertFalse(draft.documents.exists())
 
     def test_exit_multiple_references(self):
         self.confirm(self.fill(self.draft("exit", [self.first, self.second]), [(1, 2), (0, 4)]))
@@ -194,7 +196,7 @@ class OperationTests(TestCase):
         with self.assertRaises(ValidationError):
             confirm_movement(draft.pk, actor=self.admin, report_requested=False)
         reviewed, _ = operations.review_draft(draft.pk, actor=self.admin, revision=draft.revision)
-        with self.assertRaisesMessage(ValidationError, "relatório"):
+        with self.assertRaisesMessage(ValidationError, "PDF"):
             confirm_movement(draft.pk, actor=self.admin, review_token=reviewed.review_token)
 
     def test_edit_invalidates_review_token(self):

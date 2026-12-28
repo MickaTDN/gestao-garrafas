@@ -4,7 +4,7 @@
 {% block content %}
 <div class="intro"><div><div class="eyebrow">OPERAÇÃO · SEM EFEITO NO STOCK</div><h1>{% if movement.pk %}{{ movement }}{% elif movement.kind == 'inventory' %}Novo inventário{% else %}Nova {{ movement.get_kind_display|lower }}{% endif %}</h1><p class="muted">O stock só muda após conferência e confirmação. A pesquisa de seleção preserva os campos em edição. Guarde antes de mudar de página ou filtrar contagens de um inventário completo.</p></div></div>
 <div class="toolbar">{% if movement.pk %}<a class="btn danger" href="{% url 'web:operation-cancel' movement.pk %}">Cancelar operação</a>{% else %}<a class="btn secondary" href="{% url 'web:home' %}">Cancelar operação</a>{% endif %}</div>
-{% if expired %}<p class="banner" role="alert">Esta operação pertence a outro dia e não pode ser confirmada. Pode consultar os dados, cancelar a operação ou <a href="{% url 'web:'|add:movement.kind %}">iniciar uma nova operação</a>. O stock permanece inalterado.</p>{% endif %}
+{% if resuming_entry %}<p class="banner" role="alert">Rascunho de {{ movement.date|date:'d/m/Y' }}. Guarde e confira novamente todas as linhas. A data oficial será a do dia da confirmação.</p>{% elif expired %}<p class="banner" role="alert">A operação ou a conferência pertence a outro dia. {% if movement.local_entry %}Guarde e confira novamente todas as linhas.{% else %}Pode consultar os dados, cancelar a operação ou <a href="{% url 'web:'|add:movement.kind %}">iniciar uma nova operação</a>.{% endif %}</p>{% endif %}
 {% if movement.correction_of_id %}<p class="banner">Correção relacionada com <a href="{% url 'web:operation-detail' movement.correction_of_id %}">{{ movement.correction_of }}</a>. Indique a contagem física correta e um motivo. O original será preservado.</p>{% endif %}
 {% if movement.kind == 'inventory' %}
 <section class="card stack"><h2>Tipo de inventário</h2>{% if scope_form %}{{ scope_form.as_p }}<p>Completo: inclui todas as referências ativas abrangidas pela pesquisa. Parcial: selecione as referências pretendidas.</p>{% else %}<p>{{ movement.get_inventory_scope_display }} · {{ counted }} / {{ total_lines }} referências contadas.</p>{% endif %}<p>Vazio = ainda não contado; introduza 0 para confirmar uma contagem de zero. Se o stock mudar, é obrigatória nova conferência.</p></section>
@@ -34,6 +34,13 @@
 <section class="card stack"{% if not movement.pk and movement.kind != 'inventory' %} hidden{% endif %}>{{ header.as_p }}<datalist id="people">{% for person in people %}<option value="{{ person.name }}"></option>{% endfor %}</datalist>{% if movement.kind != 'inventory' %}<small>Selecione uma pessoa pelo nome ou introduza um novo nome.</small>{% endif %}</section>
 {% if movement.pk %}<div class="toolbar"><button class="btn secondary" name="action" value="save">Guardar operação</button>{% if movement.kind == 'inventory' %}<button class="btn secondary" name="action" value="recheck">Conferi novamente as contagens com o stock atual</button>{% endif %}<button class="btn" name="action" value="review">Guardar e conferir operação</button></div>{% endif %}
 </form>
+{% if saved_summary %}
+<section class="card stack more-areas" aria-labelledby="saved-movement-summary">
+  <h2 id="saved-movement-summary">Resumo guardado</h2>
+  <p>{{ saved_summary|length }} referência{{ saved_summary|length|pluralize }} · {{ saved_total }} garrafas</p>
+  <ul>{% for name, quantity, capacity in saved_summary %}<li>{{ name }} · {% if quantity == None %}Quantidade por indicar{% else %}{{ quantity|stock_quantity:capacity }}{% endif %}</li>{% endfor %}</ul>
+</section>
+{% endif %}
 {% include 'web/operations/pending.html' %}
 {% endblock %}
 {% block scripts %}<script src="{% static 'js/search.js' %}" defer></script><script src="{% static 'js/sectors.js' %}" defer></script><script src="{% static 'js/operations.js' %}" defer></script>{% endblock %}

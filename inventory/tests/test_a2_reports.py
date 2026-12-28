@@ -76,7 +76,7 @@ class ReportLifecycleTests(TestCase):
             result, [(2026, "Mov-1/26"), (2026, "Mov-2/26"), (2027, "Mov-1/27"), (2027, "Mov-2/27")]
         )
 
-    def test_previous_day_draft_cannot_be_confirmed_even_after_forging_today_date(self):
+    def test_forged_date_does_not_change_original_entry_draft_date_or_count_as_review(self):
         yesterday = timezone.make_aware(
             datetime.combine(timezone.localdate() - timedelta(days=1), time(12))
         )
@@ -91,24 +91,24 @@ class ReportLifecycleTests(TestCase):
             header={"person_name": "Cliente fictício", "date": timezone.localdate()},
             rows=[{"id": draft.lines.get().pk, "units": 2}],
         )
-        reviewed, _ = operations.review_draft(draft.pk, actor=self.admin, revision=draft.revision)
+        self.assertEqual(draft.date, timezone.localdate(yesterday))
         with self.assertRaisesMessage(ValidationError, "outro dia"):
             confirm_movement(
                 draft.pk,
                 actor=self.admin,
-                review_token=reviewed.review_token,
+                review_token=draft.review_token,
                 report_requested=True,
             )
         self.reference.refresh_from_db()
         self.assertEqual(self.reference.current_stock, 50)
         self.assertFalse(ReportNumber.objects.exists())
-        operations.cancel_draft(draft.pk, actor=self.admin, revision=reviewed.revision)
+        operations.cancel_draft(draft.pk, actor=self.admin, revision=draft.revision)
         self.assertEqual(Movement.objects.get(pk=draft.pk).status, "cancelled")
 
     def test_future_or_backdated_official_date_rejected(self):
         for difference in (-1, 1):
             draft = operations.create_draft(
-                actor=self.admin, kind="entry", references=[self.reference]
+                actor=self.admin, kind="exit", references=[self.reference]
             )
             draft = operations.save_draft(
                 draft.pk,

@@ -62,7 +62,7 @@ class MovementNumberTests(TestCase):
             confirmed_operation(self.actor, self.ref, kind=kind, report=report)
             for kind, report in [
                 ("entry", False),
-                ("exit", False),
+                ("exit", True),
                 ("entry", True),
                 ("entry", False),
             ]
@@ -128,7 +128,7 @@ class MovementNumberTests(TestCase):
             [(2026, "Mov-1/26"), (2026, "Mov-2/26"), (2027, "Mov-1/27"), (2027, "Mov-2/27")],
         )
 
-    def test_midnight_year_boundary_does_not_assign_number_to_previous_day_draft(self):
+    def test_midnight_year_boundary_requires_new_review_and_preserves_original_draft_date(self):
         with patch(
             "django.utils.timezone.now",
             return_value=datetime(2026, 12, 31, 23, 59, tzinfo=dt_timezone.utc),
@@ -158,10 +158,20 @@ class MovementNumberTests(TestCase):
                 )
             self.assertFalse(ReportSequence.objects.filter(year=2027).exists())
             new_year = confirmed_operation(self.actor, self.ref, kind="entry", report=True)
+            resumed, _ = operations.review_draft(draft.pk, actor=self.actor, revision=draft.revision)
+            self.assertEqual((resumed.date, resumed.created_at), (draft.date, draft.created_at))
+            self.assertNotEqual(resumed.review_token, reviewed.review_token)
+            with self.assertRaisesMessage(ValidationError, "Reveja a operação"):
+                confirm_movement(draft.pk, actor=self.actor, review_token=reviewed.review_token, report_requested=False)
+            final = confirm_movement(draft.pk, actor=self.actor, review_token=resumed.review_token, report_requested=False)
         self.assertEqual(str(old_year.report_number), "Mov-1/26")
         self.assertEqual(str(new_year.report_number), "Mov-1/27")
-        self.assertFalse(ReportNumber.objects.filter(movement=draft).exists())
-        self.assertEqual(Reference.objects.get(pk=self.ref.pk).current_stock, 34)
+        self.assertEqual(str(final.report_number), "Mov-2/27")
+        self.assertEqual(final.date.isoformat(), "2027-01-01")
+        self.assertEqual(final.created_at, draft.created_at)
+        self.assertEqual(final.audit_events.get(action="movement.entry_resumed").details["draft_date"], "2026-12-31")
+        self.assertEqual(final.audit_events.get(action="movement.confirmed").details["official_date"], "2027-01-01")
+        self.assertEqual(Reference.objects.get(pk=self.ref.pk).current_stock, 36)
 
     def test_failure_after_number_stock_and_documents_rolls_back_everything(self):
         draft = operations.create_draft(actor=self.actor, kind="entry", references=[self.ref])

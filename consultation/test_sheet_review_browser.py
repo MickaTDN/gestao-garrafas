@@ -57,8 +57,7 @@ class PendingReviewBrowserTests(SheetFixtures, StaticLiveServerTestCase):
         self.page.get_by_role(
             "heading", name="Confirmação oficial explícita", exact=True
         ).wait_for()
-        if kind == "entry":
-            self.page.locator('select[name="report_requested"]').select_option(report)
+        self.page.locator('select[name="report_requested"]').select_option(report)
         self.page.locator('input[name="confirm"]').check()
         self.page.get_by_role("button", name="Confirmar movimento oficial", exact=True).click()
         self.page.get_by_role(
@@ -77,12 +76,12 @@ class PendingReviewBrowserTests(SheetFixtures, StaticLiveServerTestCase):
         self.assertEqual(
             self.database_call(lambda: Reference.objects.get(pk=self.ref.pk).current_stock), 20
         )
-        self.page.get_by_text("Entrada sem PDF, conforme opção confirmada.", exact=True).wait_for()
+        self.page.get_by_text("PDF dispensado na confirmação oficial.", exact=True).wait_for()
 
     def test_mobile_exit_generates_verified_pdf(self):
         self.page.set_viewport_size({"width": 390, "height": 844})
         self.open_sheet("exit")
-        self.finish("exit")
+        self.finish("exit", report="yes")
         response = self.page.request.get(
             self.live_server_url
             + self.page.get_by_role("link", name="Abrir PDF oficial", exact=True).get_attribute(

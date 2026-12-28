@@ -58,7 +58,7 @@ class DocumentTests(TestCase):
             AuditEvent.objects.filter(action="document.created", movement=movement).exists()
         )
 
-    def test_exit_always_generates_report_and_simple_never_signature(self):
+    def test_simple_exit_with_pdf_choice_has_report_and_no_signature(self):
         movement = confirmed_operation(self.admin, self.ref)
         _, _, text = self.pdf(movement)
         self.assertIn("confirmação simples", text)
@@ -269,7 +269,7 @@ class DocumentTests(TestCase):
             rows=[{"id": line.pk, "units": 1} for line in draft.lines.all()],
         )
         reviewed, _ = operations.review_draft(draft.pk, actor=self.admin, revision=draft.revision)
-        movement = confirm_movement(draft.pk, actor=self.admin, review_token=reviewed.review_token)
+        movement = confirm_movement(draft.pk, actor=self.admin, review_token=reviewed.review_token, report_requested=True)
         document, payload, text = self.pdf(movement)
         self.assertGreater(len(PdfReader(io.BytesIO(payload)).pages), 1)
         self.assertEqual(len(document.metadata["lines"]), 70)

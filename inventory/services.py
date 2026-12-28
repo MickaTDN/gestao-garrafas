@@ -206,9 +206,13 @@ def confirm_movement(
     catalogue_lock()
     movement = Movement.objects.select_for_update().get(pk=movement_id)
     owned_draft(movement, actor)
-    if movement.workflow_version and (
-        movement.date != timezone.localdate()
-        or timezone.localtime(movement.created_at).date() != timezone.localdate()
+    now = timezone.now()
+    today = timezone.localdate(now)
+    if movement.local_entry:
+        if movement.review_snapshot.get("__official_date__") != today.isoformat():
+            raise ValidationError("A conferência é de outro dia ou está em falta. Confira novamente a entrada.")
+    elif movement.workflow_version and (
+        movement.date != today or timezone.localtime(movement.created_at).date() != today
     ):
         raise ValidationError(
             "Uma operação de outro dia não pode ser confirmada. Cancele-a ou inicie uma nova operação."
@@ -222,6 +226,18 @@ def confirm_movement(
         if movement.kind not in ("exit", "inventory") or validation not in ("simple", "signed"):
             raise ValidationError("Método de validação inválido.")
         movement.validation = validation
+    if movement.kind == Movement.Kind.EXIT:
+        if movement.validation == Movement.Validation.SIGNED and report_requested is False:
+            raise ValidationError("Uma saída com assinatura desenhada exige PDF.")
+        if movement.workflow_version:
+            if movement.validation == Movement.Validation.SIMPLE and type(report_requested) is not bool:
+                raise ValidationError("Indique se pretende gerar o PDF desta saída.")
+            if report_requested is not None and type(report_requested) is not bool:
+                raise ValidationError("Opção de PDF inválida.")
+            movement.exit_pdf_waived = (
+                movement.validation == Movement.Validation.SIMPLE and report_requested is False
+            )
+        movement.report_requested = not movement.exit_pdf_waived
     if movement.validation == "signed":
         if movement.kind not in ("exit", "inventory"):
             raise ValidationError("A assinatura só é utilizada nas saídas e inventários.")
@@ -233,11 +249,13 @@ def confirm_movement(
     if movement.workflow_version:
         if movement.kind == "entry":
             if type(report_requested) is not bool:
-                raise ValidationError("Indique se pretende um futuro relatório desta entrada.")
+                raise ValidationError("Indique se pretende gerar o PDF desta entrada.")
             movement.report_requested = report_requested
         if not review_token or str(movement.review_token) != str(review_token):
             raise ValidationError("Reveja a operação antes de confirmar.")
         snapshot = {str(pk): reference_state(ref) for pk, ref in references.items()}
+        if movement.local_entry:
+            snapshot["__official_date__"] = today.isoformat()
         from .proposals import materialize
         from .proposals import snapshot as proposal_snapshot
 
@@ -290,16 +308,22 @@ def confirm_movement(
         ref.stock_version += 1
         ref.location, ref.sector = location, sector
         ref.save(update_fields=["current_stock", "stock_version", "location", "sector"])
+    draft_date = movement.date
+    # The number guard checks the persisted draft's official year and PDF choice.
+    if movement.local_entry:
+        movement.date = today
+    movement.save(update_fields=["date", "validation", "report_requested", "exit_pdf_waived"])
     movement.status = Movement.Status.CONFIRMED
-    movement.occurred_at = timezone.now()
+    movement.occurred_at = now
     movement.created_by = movement.created_by or actor
     movement.confirmed_by = actor
     movement.person_name = movement.person.name if movement.person_id else ""
-    movement.report_requested = movement.report_requested or movement.kind == Movement.Kind.EXIT
     number = allocate_number(movement.date.year)
     document = create_confirmation_documents(
         movement, actor=actor, signature=signature, number=number
     )
+    if movement.local_entry and timezone.localdate() != today:
+        raise ValidationError("O dia mudou durante a confirmação. Confira novamente a entrada.")
     identity = ReportNumber.objects.create(
         movement=movement, document=document, year=movement.date.year, number=number
     )
@@ -323,6 +347,7 @@ def confirm_movement(
             "line_count": len(lines),
             "correction_of": movement.correction_of_id,
             "number": str(identity),
+            **({"draft_date": draft_date.isoformat(), "official_date": today.isoformat()} if movement.local_entry else {}),
         },
     )
     return movement

@@ -42,3 +42,8 @@ details.operation-line>summary{cursor:pointer;display:list-item;padding:4px 0}de
 .inventory-line .line-summary-quantity{float:none;display:block;margin-top:4px}
 
 #operation-form[data-kind=inventory] .reference-choice{white-space:normal}.inventory-line>summary{overflow-wrap:anywhere}
+
+.movement-icon{display:inline-block;width:14px;height:2px;background:currentColor;position:relative;flex:none}
+.movement-icon::after{content:"";position:absolute;right:0;top:-3px;width:7px;height:7px;border-top:2px solid currentColor;border-right:2px solid currentColor;transform:rotate(45deg)}
+.movement-icon-in{transform:rotate(45deg)}
+.movement-icon-out{transform:rotate(-45deg)}

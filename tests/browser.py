@@ -14,7 +14,7 @@ from django.urls import reverse
 from playwright.sync_api import expect, sync_playwright
 
 from accounts.models import User
-from inventory.models import Location, Reference
+from inventory.models import Location, Movement, Reference
 
 
 class BrowserSmokeTests(StaticLiveServerTestCase):
@@ -306,8 +306,7 @@ class OperationalBrowserTests(StaticLiveServerTestCase):
         # Correction before confirmation is available and invalidates the old review.
         page.get_by_role("link", name="Corrigir referências ou quantidades", exact=True).click()
         page.get_by_role("button", name="Guardar e conferir operação", exact=True).click()
-        if kind == "entry":
-            page.locator('select[name="report_requested"]').select_option("yes")
+        page.locator('select[name="report_requested"]').select_option("yes")
         self.assert_responsive(page, width)
         page.locator('input[name="confirm"]').check()
         page.get_by_role(
@@ -370,6 +369,54 @@ class OperationalBrowserTests(StaticLiveServerTestCase):
 
     def test_exit_mobile(self):
         self.entry_exit("exit", 390)
+
+    def test_keyboard_reuses_selected_line_and_confirmation_survives_lost_response(self):
+        page = self.page("entry", 390, service_workers="block")
+        search = page.get_by_label("Pesquisar referência", exact=True)
+        search.fill(self.first.code)
+        search.press("Enter")
+        choice = page.get_by_role("button", name=self.first.name, exact=True)
+        choice.press("Enter")
+        page.get_by_label("Pessoa que entregou", exact=True).fill("Pessoa fictícia de retoma de ligação")
+        page.get_by_label("Garrafas soltas", exact=True).fill("2")
+        page.get_by_role("button", name="Confirmar quantidade", exact=True).press("Enter")
+        expect(search).to_be_focused()
+        search.fill(self.first.code)
+        search.press("Enter")
+        existing = page.get_by_role("link", name=self.first.name, exact=False).filter(has_text="Ir para a linha existente")
+        existing.press("Enter")
+        expect(page.locator(".operation-line summary")).to_be_focused()
+        expect(page.locator(".operation-line")).to_have_count(1)
+        expect(page.get_by_text("1 referência", exact=False).first).to_be_visible()
+        page.get_by_role("button", name="Guardar e conferir operação", exact=True).press("Enter")
+        page.wait_for_url("**/conferir/")
+        review_url = page.url
+        page.locator('input[name="confirm"]').press("Space")
+        pdf = page.locator('select[name="report_requested"]')
+        pdf.press("End")
+        expect(pdf).to_have_value("no")
+        posted = []
+
+        def drop_confirmation_response(route):
+            if route.request.method != "POST":
+                route.continue_()
+                return
+            posted.append(route.request.post_data)
+            response = route.fetch(max_redirects=0)
+            self.assertEqual(response.status, 302)
+            route.abort()
+
+        page.route(review_url, drop_confirmation_response)
+        with page.expect_event("requestfailed", predicate=lambda req: req.method == "POST"):
+            page.get_by_role("button", name="Confirmar entrada", exact=True).press("Enter")
+        self.assertEqual(len(posted), 1)
+        response = page.request.post(review_url, data=posted[0], headers={
+            "Content-Type": "application/x-www-form-urlencoded", "Referer": review_url,
+        })
+        self.assertEqual(response.status, 200)
+        self.assertIn("PDF dispensado", response.text())
+        self.assertEqual(self.stocks(), [17, 5])
+        self.assertEqual(self.database_call(lambda: Movement.objects.filter(status="confirmed").count()), 1)
 
     def test_reference_search_recovers_early_input_without_losing_draft_fields(self):
         for kind in ("entry", "exit"):

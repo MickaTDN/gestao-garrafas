@@ -200,12 +200,8 @@ def detail(request, pk):
     confirmation = Confirmation(
         request.POST if action == "confirm" else None,
         initial={"sequence": sequence, "token": event.data.get("token") if event else None},
+        kind=payload["kind"],
     )
-    if payload["kind"] == "entry":
-        confirmation.fields.pop("validation")
-        confirmation.fields.pop("signature_data")
-    else:
-        confirmation.fields.pop("report_requested")
     if request.method == "POST":
         form = (
             correction if action == "correct" else confirmation if action == "confirm" else decision
