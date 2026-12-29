@@ -113,10 +113,12 @@ class AccessProfileTests(TestCase):
             "reference-create",
             "locations",
             "import-list",
-            "export",
         ):
             for method in (self.client.get, self.client.post):
                 self.assertEqual(method(reverse("web:" + route)).status_code, 403)
+        export = reverse("web:export")
+        self.assertEqual(self.client.get(export).status_code, 403)
+        self.assertEqual(self.client.post(export).status_code, 405)
         home = self.client.get(reverse("web:home"))
         for hidden in ("web:inventory", "web:users", "web:references"):
             self.assertNotContains(home, reverse(hidden))

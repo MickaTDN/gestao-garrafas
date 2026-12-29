@@ -1,0 +1,63 @@
+Chromium 154.0.8037.57 built on Debian GNU/Linux 13 (trixie)
+Creating test database for alias 'default' ('test_gva_phase4_review_browser')...
+Found 2 test(s).
+Operations to perform:
+  Synchronize unmigrated apps: imports, messages, staticfiles, web
+  Apply all migrations: accounts, auth, consultation, contenttypes, inventory, sessions
+Synchronizing apps without migrations:
+  Creating tables...
+    Running deferred SQL...
+Running migrations:
+  Applying contenttypes.0001_initial... OK
+  Applying contenttypes.0002_remove_content_type_name... OK
+  Applying auth.0001_initial... OK
+  Applying auth.0002_alter_permission_name_max_length... OK
+  Applying auth.0003_alter_user_email_max_length... OK
+  Applying auth.0004_alter_user_username_opts... OK
+  Applying auth.0005_alter_user_last_login_null... OK
+  Applying auth.0006_require_contenttypes_0002... OK
+  Applying auth.0007_alter_validators_add_error_messages... OK
+  Applying auth.0008_alter_user_username_max_length... OK
+  Applying auth.0009_alter_user_last_name_max_length... OK
+  Applying auth.0010_alter_group_name_max_length... OK
+  Applying auth.0011_update_proxy_permissions... OK
+  Applying auth.0012_alter_user_first_name_max_length... OK
+  Applying accounts.0001_initial... OK
+  Applying accounts.0002_login_limits... OK
+  Applying accounts.0003_accessprofile_remove_user_valid_user_role_and_more... OK
+  Applying accounts.0004_substitute_profile... OK
+  Applying accounts.0005_required_password_change... OK
+  Applying inventory.0001_initial... OK
+  Applying inventory.0002_seed_locations... OK
+  Applying inventory.0003_confirmed_history_guards... OK
+  Applying inventory.0004_reconciled_import... OK
+  Applying inventory.0005_import_source_guards... OK
+  Applying inventory.0006_operational_workflows... OK
+  Applying inventory.0007_operational_audit_guards... OK
+  Applying inventory.0008_historical_labels... OK
+  Applying inventory.0009_private_documents... OK
+  Applying inventory.0010_document_identity... OK
+  Applying inventory.0011_reportsequence_reporttemplate_and_more... OK
+  Applying inventory.0012_a2_report_guards... OK
+  Applying inventory.0013_protect_a2_evidence_on_reverse... OK
+  Applying inventory.0014_movement_number_without_pdf... OK
+  Applying consultation.0001_initial... OK
+  Applying consultation.0002_authorizeddevice... OK
+  Applying consultation.0003_authorizeddevice_expires_at_and_more... OK
+  Applying consultation.0004_sheet_evidence_guards... OK
+  Applying consultation.0005_sheetaction... OK
+  Applying consultation.0006_sheet_action_guards... OK
+  Applying consultation.0005_wifi_receipt_actor... OK
+  Applying consultation.0007_merge_review_wifi... OK
+  Applying consultation.0008_reference_proposal_protocol... OK
+  Applying inventory.0015_explicit_exit_pdf_waiver... OK
+  Applying sessions.0001_initial...test_phase4_history_distinguishes_unrecorded_and_confirmed_absent_places (tests.browser.OperationalBrowserTests.test_phase4_history_distinguishes_unrecorded_and_confirmed_absent_places) ... ok
+test_phase4_history_documents_and_settings_use_authorized_workflows (tests.browser.OperationalBrowserTests.test_phase4_history_documents_and_settings_use_authorized_workflows) ... ok
+
+----------------------------------------------------------------------
+Ran 2 tests in 13.758s
+
+OK
+Destroying test database for alias 'default' ('test_gva_phase4_review_browser')...
+ OK
+System check identified no issues (0 silenced).

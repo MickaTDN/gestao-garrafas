@@ -1,0 +1,103 @@
+postgres (PostgreSQL) 17.11 (Debian 17.11-1.pgdg12+2)
+Creating test database for alias 'default' ('test_gva_phase4_review')...
+Found 42 test(s).
+Operations to perform:
+  Synchronize unmigrated apps: imports, messages, staticfiles, web
+  Apply all migrations: accounts, auth, consultation, contenttypes, inventory, sessions
+Synchronizing apps without migrations:
+  Creating tables...
+    Running deferred SQL...
+Running migrations:
+  Applying contenttypes.0001_initial... OK
+  Applying contenttypes.0002_remove_content_type_name... OK
+  Applying auth.0001_initial... OK
+  Applying auth.0002_alter_permission_name_max_length... OK
+  Applying auth.0003_alter_user_email_max_length... OK
+  Applying auth.0004_alter_user_username_opts... OK
+  Applying auth.0005_alter_user_last_login_null... OK
+  Applying auth.0006_require_contenttypes_0002... OK
+  Applying auth.0007_alter_validators_add_error_messages... OK
+  Applying auth.0008_alter_user_username_max_length... OK
+  Applying auth.0009_alter_user_last_name_max_length... OK
+  Applying auth.0010_alter_group_name_max_length... OK
+  Applying auth.0011_update_proxy_permissions... OK
+  Applying auth.0012_alter_user_first_name_max_length... OK
+  Applying accounts.0001_initial... OK
+  Applying accounts.0002_login_limits... OK
+  Applying accounts.0003_accessprofile_remove_user_valid_user_role_and_more... OK
+  Applying accounts.0004_substitute_profile... OK
+  Applying accounts.0005_required_password_change... OK
+  Applying inventory.0001_initial... OK
+  Applying inventory.0002_seed_locations... OK
+  Applying inventory.0003_confirmed_history_guards... OK
+  Applying inventory.0004_reconciled_import... OK
+  Applying inventory.0005_import_source_guards... OK
+  Applying inventory.0006_operational_workflows... OK
+  Applying inventory.0007_operational_audit_guards... OK
+  Applying inventory.0008_historical_labels... OK
+  Applying inventory.0009_private_documents... OK
+  Applying inventory.0010_document_identity... OK
+  Applying inventory.0011_reportsequence_reporttemplate_and_more... OK
+  Applying inventory.0012_a2_report_guards... OK
+  Applying inventory.0013_protect_a2_evidence_on_reverse... OK
+  Applying inventory.0014_movement_number_without_pdf... OK
+  Applying consultation.0001_initial... OK
+  Applying consultation.0002_authorizeddevice... OK
+  Applying consultation.0003_authorizeddevice_expires_at_and_more... OK
+  Applying consultation.0004_sheet_evidence_guards... OK
+  Applying consultation.0005_sheetaction... OK
+  Applying consultation.0006_sheet_action_guards... OK
+  Applying consultation.0005_wifi_receipt_actor... OK
+  Applying consultation.0007_merge_review_wifi... OK
+  Applying consultation.0008_reference_proposal_protocol... OK
+  Applying inventory.0015_explicit_exit_pdf_waiver... OK
+  Applying sessions.0001_initial...test_administrative_audit_discloses_only_allowed_fields_to_admin (web.tests_phase4.Phase4Tests.test_administrative_audit_discloses_only_allowed_fields_to_admin) ... ok
+test_area_in_use_and_scope_unavailable_via_authorized_forms (web.tests_phase4.Phase4Tests.test_area_in_use_and_scope_unavailable_via_authorized_forms) ... ok
+test_document_statuses_integrity_audit_and_historical_recovery (web.tests_phase4.Phase4Tests.test_document_statuses_integrity_audit_and_historical_recovery) ... ok
+test_history_xlsx_includes_transfer_origin_without_counting_a_second_row (web.tests_phase4.Phase4Tests.test_history_xlsx_includes_transfer_origin_without_counting_a_second_row) ... ok
+test_history_xlsx_scope_drafts_and_documents_recheck_revocation (web.tests_phase4.Phase4Tests.test_history_xlsx_scope_drafts_and_documents_recheck_revocation) ... ok
+test_missing_historical_position_keys_and_explicit_nulls_have_distinct_labels (web.tests_phase4.Phase4Tests.test_missing_historical_position_keys_and_explicit_nulls_have_distinct_labels) ... ok
+test_paginated_history_export_keeps_all_results_in_list_order (web.tests_phase4.Phase4Tests.test_paginated_history_export_keeps_all_results_in_list_order) ... ok
+test_reference_opening_balances_require_full_history_even_after_revocation (web.tests_phase4.Phase4Tests.test_reference_opening_balances_require_full_history_even_after_revocation) ... ok
+test_scoped_history_and_xlsx_reconstruct_balances_and_freeze_positions (web.tests_phase4.Phase4Tests.test_scoped_history_and_xlsx_reconstruct_balances_and_freeze_positions) ... ok
+test_dashboard_counts_confirmed_operations_at_lisbon_day_boundaries_and_by_profile (web.tests_functional_queries.FunctionalQueriesTests.test_dashboard_counts_confirmed_operations_at_lisbon_day_boundaries_and_by_profile) ... ok
+test_default_stock_includes_zero_and_alerts_prioritize_zero_then_shortfall (web.tests_functional_queries.FunctionalQueriesTests.test_default_stock_includes_zero_and_alerts_prioritize_zero_then_shortfall) ... ok
+test_each_export_dataset_requires_read_permission_and_filters_cannot_expand_it (web.tests_functional_queries.FunctionalQueriesTests.test_each_export_dataset_requires_read_permission_and_filters_cannot_expand_it) ... ok
+test_edit_refuses_new_name_collision_and_preserves_existing_homonyms_and_history (web.tests_functional_queries.FunctionalQueriesTests.test_edit_refuses_new_name_collision_and_preserves_existing_homonyms_and_history) ... ok
+test_history_export_respects_owner_kind_revocation_and_inactive_historical_lines (web.tests_functional_queries.FunctionalQueriesTests.test_history_export_respects_owner_kind_revocation_and_inactive_historical_lines) ... ok
+test_inactive_lookup_is_denied_on_list_and_download_even_with_repeated_state (web.tests_functional_queries.FunctionalQueriesTests.test_inactive_lookup_is_denied_on_list_and_download_even_with_repeated_state) ... ok
+test_reference_history_button_follows_the_endpoint_permission (web.tests_functional_queries.FunctionalQueriesTests.test_reference_history_button_follows_the_endpoint_permission) ... ok
+test_standalone_transfers_require_integral_history_even_with_catalogue_and_locations (web.tests_functional_queries.FunctionalQueriesTests.test_standalone_transfers_require_integral_history_even_with_catalogue_and_locations) ... ok
+test_stock_combined_filters_have_exact_order_totals_and_excel_across_pages (web.tests_functional_queries.FunctionalQueriesTests.test_stock_combined_filters_have_exact_order_totals_and_excel_across_pages) ... ok
+test_transfers_follow_confirmed_movement_scope_and_standalone_catalogue_permission (web.tests_functional_queries.FunctionalQueriesTests.test_transfers_follow_confirmed_movement_scope_and_standalone_catalogue_permission) ... ok
+test_anonymous_cannot_access_pdf_signature_or_exports (web.tests_stage4.DeliveryTests.test_anonymous_cannot_access_pdf_signature_or_exports) ... ok
+test_documents_have_no_public_media_or_storage_key_route (web.tests_stage4.DeliveryTests.test_documents_have_no_public_media_or_storage_key_route) ... ok
+test_export_filters_code_location_sector_and_state (web.tests_stage4.DeliveryTests.test_export_filters_code_location_sector_and_state) ... ok
+test_formula_injection_text_is_escaped_but_negative_quantities_numeric (web.tests_stage4.DeliveryTests.test_formula_injection_text_is_escaped_but_negative_quantities_numeric) ... ok
+test_formula_prefixes_are_text_and_preserve_numeric_signs (web.tests_stage4.DeliveryTests.test_formula_prefixes_are_text_and_preserve_numeric_signs) ... ok
+test_historical_export_keeps_original_inputs_names_and_capacity (web.tests_stage4.DeliveryTests.test_historical_export_keeps_original_inputs_names_and_capacity) ... ok
+test_imported_history_never_creates_or_pretends_pdf (web.tests_stage4.DeliveryTests.test_imported_history_never_creates_or_pretends_pdf) ... ok
+test_integrity_failure_returns_503_without_document_bytes (web.tests_stage4.DeliveryTests.test_integrity_failure_returns_503_without_document_bytes) ... ok
+test_invalid_filters_rejected_and_no_secrets_in_exports (web.tests_stage4.DeliveryTests.test_invalid_filters_rejected_and_no_secrets_in_exports) ... ok
+test_location_export_includes_sectors_and_empty_locations (web.tests_stage4.DeliveryTests.test_location_export_includes_sectors_and_empty_locations) ... ok
+test_manifest_has_scope_standalone_and_valid_icons (web.tests_stage4.DeliveryTests.test_manifest_has_scope_standalone_and_valid_icons) ... ok
+test_missing_or_metadata_only_or_draft_document_not_listed (web.tests_stage4.DeliveryTests.test_missing_or_metadata_only_or_draft_document_not_listed) ... ok
+test_private_pages_exports_and_documents_have_no_store_and_csp (web.tests_stage4.DeliveryTests.test_private_pages_exports_and_documents_have_no_store_and_csp) ... ok
+test_production_manifest_hashes_are_used_by_offline_worker (web.tests_stage4.DeliveryTests.test_production_manifest_hashes_are_used_by_offline_worker) ... ok
+test_public_offline_page_contains_no_user_or_stock (web.tests_stage4.DeliveryTests.test_public_offline_page_contains_no_user_or_stock) ... ok
+test_reference_export_includes_inactive_unknown_capacity_not_zero (web.tests_stage4.DeliveryTests.test_reference_export_includes_inactive_unknown_capacity_not_zero) ... ok
+test_report_filters_reference_and_period (web.tests_stage4.DeliveryTests.test_report_filters_reference_and_period) ... ok
+test_service_worker_only_whitelists_public_cache_and_never_posts (web.tests_stage4.DeliveryTests.test_service_worker_only_whitelists_public_cache_and_never_posts) ... ok
+test_stock_export_active_and_canonical_box_equivalence (web.tests_stage4.DeliveryTests.test_stock_export_active_and_canonical_box_equivalence) ... ok
+test_transfers_export_before_and_after_filters_and_zero_impact (web.tests_stage4.DeliveryTests.test_transfers_export_before_and_after_filters_and_zero_impact) ... ok
+test_viewer_can_open_download_and_print_real_pdf_only (web.tests_stage4.DeliveryTests.test_viewer_can_open_download_and_print_real_pdf_only) ... ok
+test_history_initially_collapsed_and_get_never_mutates_audit_or_stock (web.tests_a2.A2WebTests.test_history_initially_collapsed_and_get_never_mutates_audit_or_stock) ... ok
+test_parallel_area_edits_preserve_a_chain_of_audit_values (web.tests_phase4.Phase4AdministrationConcurrencyTests.test_parallel_area_edits_preserve_a_chain_of_audit_values) ... ok
+
+----------------------------------------------------------------------
+Ran 42 tests in 24.630s
+
+OK
+Destroying test database for alias 'default' ('test_gva_phase4_review')...
+ OK
+System check identified no issues (0 silenced).

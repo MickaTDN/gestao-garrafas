@@ -22,7 +22,6 @@ from inventory import catalog, operations
 from inventory.models import Movement, Person, Reference
 from inventory.ordering import inventory_order
 from inventory.presentation import entered_quantity, stock_quantity
-from inventory.reporting import can_regenerate, issued_filter, with_file_status
 from inventory.services import (
     confirm_movement,
     inventory_count_state,
@@ -33,6 +32,7 @@ from inventory.services import (
 )
 
 from .catalog import _errors
+from .history_data import ledger_details, prepare_document_links, prepare_ledger_entry
 from .operation_forms import (
     EntryReferenceForm,
     HeaderForm,
@@ -952,33 +952,18 @@ def correction(request, pk):
 @require_GET
 def detail(request, pk):
     movement = get_object_or_404(
-        visible_movements(
-            request.user,
-            Movement.objects.select_related(
-                "person", "created_by", "confirmed_by", "correction_of", "report_number"
-            ),
-        ).prefetch_related(
-            "lines__sources",
-            "location_changes__location_before",
-            "location_changes__location_after",
-            "location_changes__sector_before",
-            "location_changes__sector_after",
-            "corrections",
-            "audit_events__actor",
-        ),
+        ledger_details(visible_movements(request.user, Movement.objects.all()), request.user),
         pk=pk,
         status="confirmed",
     )
-    pdfs = list(with_file_status(movement.documents.filter(issued_filter(), kind="pdf")))
-    for pdf in pdfs:
-        pdf.allow_regenerate = can_regenerate(request.user, pdf)
+    prepare_ledger_entry(movement)
+    prepare_document_links(movement, request.user)
     return render(
         request,
         "web/operations/detail.html",
         {
             "section": "history",
             "movement": movement,
-            "pdfs": pdfs,
         },
     )
 

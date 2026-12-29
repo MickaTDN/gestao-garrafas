@@ -229,9 +229,7 @@ def movement_plans(movement, lines, references, *, actor, signed=False):
             sector = Sector.objects.get(pk=line.target_sector_id) if line.target_sector_id else None
             if sector and sector.location_id != location.pk:
                 raise ValidationError("O setor não pertence à localização escolhida.")
-            if (location.pk != ref.location_id and not location.active) or (
-                sector and sector.pk != ref.sector_id and not sector.active
-            ):
+            if not location.active or (sector and not sector.active):
                 raise ValidationError("Escolha localizações e setores ativos.")
             validate_inventory_transfer(
                 actor=actor, movement=movement, reference=ref, location=location,
@@ -386,7 +384,18 @@ def confirm_movement(
     # The number guard checks the persisted draft's official year and PDF choice.
     if movement.local_entry:
         movement.date = today
-    movement.save(update_fields=["date", "validation", "report_requested", "exit_pdf_waived"])
+    movement.source_metadata = {
+        **movement.source_metadata,
+        "history_positions": {
+            plan["reference"].code: {
+                "location": plan["location"].name,
+                "sector": plan["sector"].name if plan["sector"] else None,
+            }
+            for plan in plans
+        },
+        "history_responsible": actor.username,
+    }
+    movement.save(update_fields=["date", "validation", "report_requested", "exit_pdf_waived", "source_metadata"])
     movement.status = Movement.Status.CONFIRMED
     movement.occurred_at = now
     movement.created_by = movement.created_by or actor

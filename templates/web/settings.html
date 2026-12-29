@@ -4,7 +4,7 @@
 <div class="card stack"><h1>Definições</h1><a class="btn secondary" href="{% url 'web:my-account' %}">A minha conta</a><p>Altere a sua palavra-passe de acesso.</p></div>
 {% if access.admin %}
 <div class="card stack"><a class="btn secondary" href="{% url 'web:sheets' %}">Receber folhas pendentes</a></div>
-<div class="toolbar"><a class="btn secondary" href="{% url 'web:users' %}">Gerir utilizadores</a></div>
+<div class="toolbar"><a class="btn secondary" href="{% url 'web:users' %}">Gerir utilizadores</a><a class="btn secondary" href="{% url 'web:administrative-audit' %}">Auditoria administrativa</a></div>
 <div class="intro"><div><div class="eyebrow">ADMINISTRAÇÃO</div><h2>Gestão administrativa</h2><p class="muted intro-description">Acesso reservado ao administrador.</p></div></div>
 <div class="grid two"><div class="card stack"><h2>Perfis de acesso</h2><a class="btn secondary" href="{% url 'web:profiles' %}">Perfis de Acesso</a><p><strong>Administrador:</strong> acesso às áreas de gestão.</p><p><strong>Consulta:</strong> consulta de stock e histórico sem permissões de alteração.</p></div><div class="card stack"><h2>Catálogo e localizações</h2><p>Gerir referências, alertas, localizações e setores, preservando os dados associados.</p><div class="row wrapping"><a class="btn secondary" href="{% url 'web:stock' %}">Stock e fichas</a><a class="btn secondary" href="{% url 'web:locations' %}">Localizações e setores</a><a class="btn secondary" href="{% url 'web:import-list' %}">Importações do Excel</a></div><p class="muted">As pessoas são selecionadas nas operações.</p></div></div>
 {% if native_backup_channel %}
@@ -13,5 +13,10 @@
 <div class="row wrapping"><a class="btn secondary" href="gva-backup-{{ native_backup_channel }}:">Criar backup</a><a class="btn secondary" href="gva-recover-{{ native_backup_channel }}:">Recuperar backup</a></div>
 <p class="muted">Se o navegador não abrir o assistente, utilize o atalho Gestão Vertente Aveludada → Cópias de segurança / recuperar. No Android, utilize também a exportação de preferências da Stock Vertente Aveludada.</p></div>
 {% endif %}
+{% else %}
+{% if access.catalog_manage or access.locations_manage %}<div class="toolbar">
+{% if access.catalog_manage %}<a class="btn secondary" href="{% url 'web:references' %}">Gerir referências e alertas</a>{% endif %}
+{% if access.locations_manage %}<a class="btn secondary" href="{% url 'web:locations' %}">Localizações e setores</a>{% endif %}
+</div>{% endif %}
 {% endif %}
 {% endblock %}

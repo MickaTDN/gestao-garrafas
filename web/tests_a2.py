@@ -198,21 +198,22 @@ class A2WebTests(TestCase):
         self.ref.refresh_from_db()
         self.assertEqual(self.ref.current_stock, 20)
 
-    def test_stock_dynamic_fragment_searches_only_name_and_keeps_pagination(self):
+    def test_stock_dynamic_fragment_searches_name_and_code_and_rejects_invalid_filters(self):
         url = reverse("web:stock")
         response = self.client.get(url)
         self.assertEqual(response.context["page_obj"].paginator.count, 2)
         self.assertContains(response, "Criar referência")
-        response = self.client.get(
-            url, {"q": "AZUL", "partial": "stock", "location": 999, "sector": 999}
-        )
+        invalid = self.client.get(url, {"q": "AZUL", "partial": "stock", "location": 999, "sector": 999})
+        self.assertEqual(invalid.status_code, 400)
+        self.assertEqual(invalid.context["page_obj"].paginator.count, 0)
+        response = self.client.get(url, {"q": "AZUL", "partial": "stock"})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.context["page_obj"].paginator.count, 1)
         self.assertNotContains(response, "Navegação principal")
         self.assertContains(response, self.ref.name)
-        self.assertNotContains(response, self.ref.code)
+        self.assertContains(response, self.ref.code)
         self.assertEqual(
-            self.client.get(url, {"q": self.ref.code}).context["page_obj"].paginator.count, 0
+            self.client.get(url, {"q": self.ref.code}).context["page_obj"].paginator.count, 1
         )
 
     def test_references_menu_removed_management_accessible_from_stock(self):
@@ -221,7 +222,7 @@ class A2WebTests(TestCase):
             self.assertNotContains(response, 'href="' + reverse("web:references") + '"')
         stock = self.client.get(reverse("web:stock"))
         self.assertContains(stock, reverse("web:reference-create"))
-        self.assertContains(stock, "state=inactive")
+        self.assertIn(("inactive", "Inativas"), stock.context["form"].fields["state"].choices)
         home = self.client.get(reverse("web:home"))
         self.assertNotContains(home, "Operações por concluir")
         self.assertNotContains(home, "Localizações existentes")
@@ -238,28 +239,29 @@ class A2WebTests(TestCase):
         self.assertEqual(len(details), 1)
         self.assertNotIn("open", details[0])
         self.assertContains(response, str(movement.report_number))
-        self.assertContains(response, "Regenerar PDF")
+        self.assertNotContains(response, "Regenerar PDF")
         self.assertEqual(AuditEvent.objects.count(), before)
         self.ref.refresh_from_db()
         self.assertEqual(self.ref.current_stock, 18)
 
-    def test_delete_requires_confirmation_and_csrf_then_history_regenerates_exact_bytes(self):
+    def test_operational_delete_is_unavailable_and_history_recovers_exact_bytes(self):
+        from inventory.reporting import delete_pdf
+
         movement = confirmed_operation(self.admin, self.ref, signed=True)
         document = movement.documents.get(kind="pdf")
         original = verified_bytes(document)
-        url = reverse("web:document-delete", args=[document.pk])
+        content_url = reverse("web:document-content", args=[document.pk])
+        old_url = content_url + "eliminar/"
         csrf = Client(enforce_csrf_checks=True)
         csrf.force_login(self.admin)
-        self.assertEqual(csrf.get(url).status_code, 200)
-        self.assertEqual(csrf.post(url, {"confirm": "yes"}).status_code, 403)
-        token = csrf.cookies["csrftoken"].value
-        self.assertEqual(csrf.post(url, {"csrfmiddlewaretoken": token}).status_code, 400)
-        self.assertEqual(
-            csrf.post(url, {"csrfmiddlewaretoken": token, "confirm": "yes"}).status_code, 302
-        )
+        self.assertEqual(csrf.get(old_url).status_code, 404)
+        self.assertEqual(csrf.post(old_url, {"confirm": "yes"}).status_code, 404)
+        self.assertEqual(verified_bytes(document), original)
+        # Reproduce an unavailable file from an older installation.
+        delete_pdf(actor=self.admin, document_id=document.pk)
         self.assertIsNone(ReportFile.objects.get(document=document).payload)
         history = self.client.get(reverse("web:history"))
-        self.assertContains(history, "Ficheiro PDF eliminado")
+        self.assertContains(history, "Ficheiro PDF indisponível")
         self.assertEqual(
             self.client.post(reverse("web:document-regenerate", args=[document.pk])).status_code,
             302,

@@ -2,9 +2,11 @@ from django import template
 from django.utils.formats import number_format
 
 from inventory.presentation import stock_quantity
+from web.history_data import position_label
 
 register = template.Library()
 register.filter("stock_quantity", stock_quantity)
+register.filter("position_label", position_label)
 
 
 @register.filter

@@ -116,7 +116,7 @@ class DeliveryTests(TestCase):
         mov.status = "confirmed"
         mov.save()
         response = self.client.get(reverse("web:operation-detail", args=[mov.pk]))
-        self.assertContains(response, "Não existe PDF guardado")
+        self.assertContains(response, "Sem PDF original registado")
         self.assertFalse(mov.documents.exists())
         self.assertNotContains(self.client.get(reverse("web:reports")), "Abrir / imprimir PDF")
 

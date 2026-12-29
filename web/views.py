@@ -4,22 +4,21 @@ from django.conf import settings as django_settings
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import PermissionDenied
 from django.core.paginator import Paginator
-from django.db.models import Case, Count, F, Prefetch, Q, Sum, Value, When
+from django.db.models import Case, Count, F, Q, Sum, Value, When
 from django.db.models.functions import Lower
 from django.shortcuts import get_object_or_404, render
 from django.views.decorators.http import require_GET
 
 from accounts.permissions import (
-    HISTORY_CAPABILITIES,
+    CAPABILITIES,
     capabilities,
     require_access,
     require_operation,
 )
-from inventory.models import Document, Reference
-from inventory.reporting import can_regenerate, issued_filter, with_file_status
+from inventory.models import AuditEvent, LocationChange, OpeningBalance, Reference
 
-from .forms import HistoryFilterForm
-from .queries import confirmed_movements, confirmed_today, low_stock, stock_selection
+from .history_data import ledger_details, prepare_document_links, prepare_ledger_entry
+from .queries import confirmed_today, history_selection, low_stock, stock_selection
 
 
 def administrator_required(view):
@@ -131,70 +130,33 @@ def stock(request):
 @require_GET
 def reference_detail(request, pk):
     require_access(request.user, "stock_view")
-    references = Reference.objects.select_related("location", "sector").prefetch_related("opening_balances")
-    if "catalog_manage" not in capabilities(request.user):
+    allowed = capabilities(request.user)
+    references = Reference.objects.select_related("location", "sector")
+    if "catalog_manage" not in allowed:
         references = references.filter(active=True)
     reference = get_object_or_404(references, pk=pk)
-    return render(
-        request, "web/reference_detail.html", {"section": "stock", "reference": reference}
-    )
+    context = {"section": "stock", "reference": reference}
+    if "history_all" in allowed:
+        context["opening_balances"] = OpeningBalance.objects.filter(reference=reference).order_by("date", "pk")
+    if {"history_all", "catalog_manage", "locations_manage"} <= allowed:
+        changes = LocationChange.objects.filter(reference=reference, movement__isnull=True).select_related("changed_by")
+        context.update(_page(request, changes.order_by("-changed_at", "-pk")))
+    return render(request, "web/reference_detail.html", context)
 
 
 @login_required
 @require_GET
 def history(request):
-    form = HistoryFilterForm(request.GET)
-    movements = (
-        confirmed_movements(request.user)
-        .select_related("person", "created_by", "confirmed_by", "correction_of")
-        .prefetch_related(
-            "lines__sources",
-            Prefetch(
-                "documents",
-                queryset=with_file_status(Document.objects.filter(issued_filter(), kind="pdf")),
-            ),
-            "report_number",
-            "location_changes__location_before",
-            "location_changes__location_after",
-            "location_changes__sector_before",
-            "location_changes__sector_after",
-        )
-        .order_by("-date", "-pk")
-    )
-    if not (capabilities(request.user) & HISTORY_CAPABILITIES):
-        raise PermissionDenied("O seu perfil não permite consultar movimentos.")
-    valid = form.is_valid()
-    if valid:
-        query = form.cleaned_data
-        if query["q"]:
-            movements = movements.filter(
-                Q(person_name__icontains=query["q"])
-                | Q(person__name__icontains=query["q"])
-                | Q(original_label__icontains=query["q"])
-                | Q(document_number__icontains=query["q"])
-                | Q(documents__metadata__report_number__icontains=query["q"])
-                | Q(lines__reference_name__icontains=query["q"])
-                | Q(lines__reference__code__icontains=query["q"])
-            ).distinct()
-        if query["start"]:
-            movements = movements.filter(date__gte=query["start"])
-        if query["end"]:
-            movements = movements.filter(date__lte=query["end"])
-    else:
-        movements = movements.none()
-    page_data = _page(request, movements, size=20)
+    form, movements = history_selection(request.user, request.GET)
+    reference_id = form.cleaned_data.get("reference")
+    page_data = _page(request, ledger_details(movements, request.user, reference_id), size=20)
     for movement in page_data["page_obj"]:
-        for document in movement.documents.all():
-            document.allow_regenerate = can_regenerate(request.user, document)
+        prepare_ledger_entry(movement, reference_id=reference_id)
+        prepare_document_links(movement, request.user)
     return render(
-        request,
-        "web/history.html",
-        {
-            "section": "history",
-            "form": form,
-            **page_data,
-        },
-        status=200 if valid else 400,
+        request, "web/history.html",
+        {"section": "history", "form": form, "reference_history": reference_id, **page_data},
+        status=200 if form.is_valid() else 400,
     )
 
 
@@ -205,6 +167,59 @@ def settings(request):
     return render(request, "web/settings.html", {"section": "settings", "native_backup_channel": channel if channel in {"synthetic", "release"} else None})
 
 
+ADMINISTRATIVE_ACTIONS = {
+    "account.created": "Conta criada", "account.updated": "Conta atualizada",
+    "account.password_reset": "Reposição de palavra-passe",
+    "profile.created": "Perfil criado", "profile.updated": "Perfil atualizado",
+    "reference.created": "Referência criada", "reference.updated": "Referência atualizada",
+    "reference.state_changed": "Estado da referência alterado",
+    "location.created": "Localização criada", "location.updated": "Localização atualizada",
+    "location.deleted": "Localização removida",
+    "sector.created": "Setor criado", "sector.updated": "Setor atualizado", "sector.deleted": "Setor removido",
+}
+AUDIT_LABELS = {
+    "user_id": "Conta", "profile_id": "Perfil", "reference_id": "Referência",
+    "location_id": "Localização", "sector_id": "Setor", "name": "Designação",
+    "role": "Tipo de conta", "profile": "Perfil", "active": "Ativo",
+    "code": "Código", "box_capacity": "Capacidade por caixa", "minimum": "Stock mínimo",
+    "capabilities": "Permissões",
+}
+
+
+def _audit_values(values, keys):
+    if not isinstance(values, dict):
+        return [(AUDIT_LABELS["active"], "Sim" if values else "Não")] if type(values) is bool else []
+    rows = []
+    for key in keys:
+        if key in values and type(values[key]) in (str, bool, int, type(None)):
+            value = values[key]
+            if type(value) is bool:
+                value = "Sim" if value else "Não"
+            elif key == "role":
+                value = {"admin": "Administrador", "viewer": "Consulta", "custom": "Personalizado"}.get(value, value)
+            rows.append((AUDIT_LABELS[key], value))
+    if "capabilities" in keys and isinstance(values.get("capabilities"), list):
+        labels = [CAPABILITIES[key] for key in values["capabilities"] if isinstance(key, str) and key in CAPABILITIES]
+        rows.append((AUDIT_LABELS["capabilities"], ", ".join(labels)))
+    return rows
+
+
+@administrator_required
+@require_GET
+def administrative_audit(request):
+    events = AuditEvent.objects.filter(action__in=ADMINISTRATIVE_ACTIONS).select_related("actor").order_by("-pk")
+    page_data = _page(request, events)
+    for event in page_data["page_obj"]:
+        event.action_label = ADMINISTRATIVE_ACTIONS[event.action]
+        event.identifiers = _audit_values(event.details, ("user_id", "profile_id", "location_id", "sector_id"))
+        if event.reference_id:
+            event.identifiers.append((AUDIT_LABELS["reference_id"], event.reference_id))
+        keys = ("name", "code", "active", "role", "profile", "location_id", "sector_id", "box_capacity", "minimum", "capabilities")
+        event.before_values = _audit_values(event.details.get("before"), keys)
+        event.after_values = _audit_values(event.details.get("after", event.details), keys)
+    return render(request, "web/administrative_audit.html", {"section": "settings", **page_data})
+
+
 FEATURES = {
     "entry": (
         "Entradas",
@@ -212,7 +227,7 @@ FEATURES = {
     ),
     "exit": (
         "Saídas",
-        "Conferência das quantidades, validação simples ou assinatura e relatório obrigatório.",
+        "Conferência das quantidades, validação simples com PDF opcional ou assinatura com PDF obrigatório.",
     ),
     "inventory": (
         "Inventário físico",

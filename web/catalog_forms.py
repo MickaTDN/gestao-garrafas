@@ -85,10 +85,20 @@ class ReferenceStateForm(forms.Form):
     active = forms.TypedChoiceField(choices=[("0", "Inativa"), ("1", "Ativa")], coerce=lambda value: value == "1")
 
 
-class LocationForm(StyledFieldsMixin, forms.ModelForm):
+class AreaStateForm(StyledFieldsMixin, forms.ModelForm):
+    active = forms.TypedChoiceField(
+        choices=[("1", "Ativo"), ("0", "Inativo")], coerce=lambda value: value == "1",
+        empty_value=None, required=False, label="Estado",
+    )
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.initial["active"] = "1" if self.instance.active else "0"
+
+class LocationForm(AreaStateForm):
     class Meta:
         model = Location
-        fields = ["name"]
+        fields = ["name", "active"]
         labels = {"name": "Designação da localização"}
 
     def clean_name(self):
@@ -98,10 +108,10 @@ class LocationForm(StyledFieldsMixin, forms.ModelForm):
         return name
 
 
-class SectorForm(StyledFieldsMixin, forms.ModelForm):
+class SectorForm(AreaStateForm):
     class Meta:
         model = Sector
-        fields = ["name", "location"]
+        fields = ["name", "location", "active"]
         labels = {"name": "Designação do setor", "location": "Localização"}
 
     def clean_name(self):
