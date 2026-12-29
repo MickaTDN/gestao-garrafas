@@ -8,8 +8,8 @@
   <dl class="detail-grid"><div><dt>Localização</dt><dd>{{ reference.location.name }}</dd></div><div><dt>Setor</dt><dd>{{ reference.sector.name|default:'Por definir' }}</dd></div><div><dt>Garrafas por caixa</dt><dd>{{ reference.box_capacity|default_if_none:'Por definir' }}</dd></div><div><dt>Stock mínimo</dt><dd>{% if reference.minimum != None %}{{ reference.minimum }} garrafas{% else %}Alerta desligado{% endif %}</dd></div><div><dt>Estado</dt><dd>{% if reference.active %}Ativa{% else %}Inativa{% endif %}</dd></div></dl>
   <div class="row wrapping"><a class="btn secondary" href="{% url 'web:stock' %}">Voltar ao stock</a>{% if access.history %}<a class="btn secondary" href="{% url 'web:history' %}?reference={{ reference.pk }}">Consultar histórico</a>{% endif %}{% if access.catalog_manage %}<a class="btn" href="{% url 'web:reference-edit' reference.pk %}">Editar ficha</a><a class="btn secondary" href="{% url 'web:reference-toggle' reference.pk %}">{% if reference.active %}Desativar{% else %}Ativar{% endif %}</a>{% endif %}</div>
 </div>
-{% if reference.opening_balances.all %}<div class="card stack more-areas"><h2>Inventário inicial e reconciliação</h2>
-{% for balance in reference.opening_balances.all %}<div class="lined"><p>{{ balance.date|date:'d/m/Y' }} · {% if balance.quantity == None %}<strong>Contagem desconhecida na fonte</strong>{% else %}Contagem registada: {{ balance.quantity }} garrafas{% endif %}</p>
+{% if opening_balances %}<div class="card stack more-areas"><h2>Inventário inicial e reconciliação</h2>
+{% for balance in opening_balances %}<div class="lined"><p>{{ balance.date|date:'d/m/Y' }} · {% if balance.quantity == None %}<strong>Contagem desconhecida na fonte</strong>{% else %}Contagem registada: {{ balance.quantity }} garrafas{% endif %}</p>
 {% if balance.basis == 'derived_unknown' %}<p>Saldo inferido para reconciliação: {{ balance.reconciliation_quantity }} garrafas. Não representa uma contagem física confirmada.</p>{% endif %}
 <small>{{ balance.explanation }}</small></div>{% endfor %}</div>{% endif %}
 {% if page_obj.object_list %}
@@ -17,7 +17,7 @@
 <h2>Transferências da ficha</h2>
 <p>Alterações de localização sem efeito no stock.</p>
 {% for change in page_obj %}
-  <p>{{ change.changed_at|date:'d/m/Y H:i' }} · {{ change.changed_by.username }} · {{ change.before_snapshot.location|default:'—' }} / {{ change.before_snapshot.sector|default:'sem setor' }} → {{ change.after_snapshot.location|default:'—' }} / {{ change.after_snapshot.sector|default:'sem setor' }}</p>
+  <p>{{ change.changed_at|date:'d/m/Y H:i' }} · {{ change.changed_by.username }} · {{ change.before_snapshot|position_label:'location' }} / {{ change.before_snapshot|position_label:'sector' }} → {{ change.after_snapshot|position_label:'location' }} / {{ change.after_snapshot|position_label:'sector' }}</p>
 {% endfor %}
 {% include 'web/pagination.html' %}
 </div>

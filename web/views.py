@@ -15,7 +15,7 @@ from accounts.permissions import (
     require_access,
     require_operation,
 )
-from inventory.models import AuditEvent, LocationChange, Reference
+from inventory.models import AuditEvent, LocationChange, OpeningBalance, Reference
 
 from .history_data import ledger_details, prepare_document_links, prepare_ledger_entry
 from .queries import confirmed_today, history_selection, low_stock, stock_selection
@@ -130,12 +130,15 @@ def stock(request):
 @require_GET
 def reference_detail(request, pk):
     require_access(request.user, "stock_view")
-    references = Reference.objects.select_related("location", "sector").prefetch_related("opening_balances")
-    if "catalog_manage" not in capabilities(request.user):
+    allowed = capabilities(request.user)
+    references = Reference.objects.select_related("location", "sector")
+    if "catalog_manage" not in allowed:
         references = references.filter(active=True)
     reference = get_object_or_404(references, pk=pk)
     context = {"section": "stock", "reference": reference}
-    if {"history_all", "catalog_manage", "locations_manage"} <= capabilities(request.user):
+    if "history_all" in allowed:
+        context["opening_balances"] = OpeningBalance.objects.filter(reference=reference).order_by("date", "pk")
+    if {"history_all", "catalog_manage", "locations_manage"} <= allowed:
         changes = LocationChange.objects.filter(reference=reference, movement__isnull=True).select_related("changed_by")
         context.update(_page(request, changes.order_by("-changed_at", "-pk")))
     return render(request, "web/reference_detail.html", context)

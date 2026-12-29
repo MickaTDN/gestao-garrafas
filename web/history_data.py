@@ -32,7 +32,7 @@ def ledger_details(query, actor, reference_id=None):
     return query.select_related("person", "created_by", "confirmed_by", "correction_of", "report_number").prefetch_related(
         Prefetch("lines", queryset=lines),
         Prefetch("documents", queryset=document_records()),
-        Prefetch("location_changes", queryset=LocationChange.objects.select_related("reference")),
+        Prefetch("location_changes", queryset=LocationChange.objects.select_related("reference").order_by("changed_at", "pk")),
     )
 
 
@@ -41,25 +41,48 @@ def historical_positions(movement):
     for document in movement.documents.all():
         if document.kind == "pdf":
             for line in document.metadata.get("lines", []):
-                if line.get("code") and "location" in line:
-                    positions[line["code"]] = {"location": line["location"], "sector": line.get("sector")}
-    positions.update(movement.source_metadata.get("history_positions", {}))
+                if not line.get("code"):
+                    continue
+                position = {field: line[field] for field in ("location", "sector") if line.get(field)}
+                # The old PDF renderer also wrote nulls when the source had no place.
+                # Only a recorded location makes its explicit null sector unambiguous.
+                if position.get("location") and "sector" in line and line["sector"] is None:
+                    position["sector"] = None
+                positions[line["code"]] = position
+    for code, position in movement.source_metadata.get("history_positions", {}).items():
+        positions[code] = {**positions.get(code, {}), **position}
+    last_positions = {}
     for change in movement.location_changes.all():
-        if change.after_snapshot:
-            positions.setdefault(change.reference.code, change.after_snapshot)
+        code = change.reference.code
+        order = (change.changed_at, change.pk)
+        if code not in last_positions or order > last_positions[code][0]:
+            last_positions[code] = (order, change.after_snapshot)
+    for code, (_, snapshot) in last_positions.items():
+        positions[code] = {**snapshot, **positions.get(code, {})}
     return positions
+
+
+def position_label(snapshot, field):
+    value = snapshot.get(field)
+    if isinstance(value, str) and value.strip():
+        return value
+    if field in snapshot and value is None:
+        return "Sem localização" if field == "location" else "Sem setor"
+    return "Localização desconhecida" if field == "location" else "Setor desconhecido"
 
 
 def prepare_ledger_entry(movement, *, reference_id=None):
     positions = historical_positions(movement)
-    for line in movement.lines.all():
-        position = positions.get(line.reference.code, {})
-        line.history_location = position.get("location")
-        line.history_sector = position.get("sector")
+    transfers = {}
     movement.history_changes = [
         change for change in movement.location_changes.all()
         if not reference_id or change.reference_id == reference_id
     ]
+    for change in movement.history_changes:
+        transfers.setdefault(change.reference_id, []).append(change)
+    for line in movement.lines.all():
+        line.history_position = positions.get(line.reference.code, {})
+        line.history_transfers = transfers.get(line.reference_id, [])
 
 
 def prepare_document_links(movement, actor):

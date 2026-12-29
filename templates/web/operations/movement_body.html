@@ -12,7 +12,7 @@
   <td>{{ line.counted_quantity|default_if_none:'—' }}</td>
   <td>{% if movement.status != 'confirmed' %}Sem efeito{% elif line|annotation_only %}Anotação sem impacto{% else %}{{ line.quantity|default_if_none:'—' }}{% endif %}</td>
   <td>{{ line.stock_before|default_if_none:'—' }} / {{ line.stock_after|default_if_none:'—' }}</td>
-  <td>{% if line.history_location %}{{ line.history_location }} / {{ line.history_sector|default:'sem setor' }}{% else %}—{% endif %}</td>
+  <td>{{ line.history_position|position_label:'location' }} / {{ line.history_position|position_label:'sector' }}</td>
   <td>{{ line.reason|default:movement.reason|default:'—' }}</td>
 </tr>
 {% endfor %}
@@ -20,5 +20,5 @@
 </table>
 </div>
 {% for change in movement.history_changes %}
-  <p>Transferência · {{ change.reference.code }}: {{ change.before_snapshot.location|default:'—' }} / {{ change.before_snapshot.sector|default:'sem setor' }} → {{ change.after_snapshot.location|default:'—' }} / {{ change.after_snapshot.sector|default:'sem setor' }} · {{ change.reason }}</p>
+  <p>Transferência · {{ change.reference.code }}: {{ change.before_snapshot|position_label:'location' }} / {{ change.before_snapshot|position_label:'sector' }} → {{ change.after_snapshot|position_label:'location' }} / {{ change.after_snapshot|position_label:'sector' }} · {{ change.reason }}</p>
 {% endfor %}

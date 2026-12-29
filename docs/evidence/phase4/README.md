@@ -48,3 +48,5 @@ rejeição dos pedidos indevidos.
 - [Terminal Chromium](chromium.txt) e [verificação visual final](chromium-final.txt)
 - [Reprodução dos quatro resultados na base, excerto sem corpos HTTP](base-excerto.txt)
 - [Histórico](historico.png), [Documentos](documentos.png), [Definições](definicoes.png) e [Auditoria](auditoria.png)
+
+Os resultados e a apresentação revistos após a auditoria independente estão registados nas [evidências da revisão](revisao.md).

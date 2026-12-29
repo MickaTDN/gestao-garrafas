@@ -24,7 +24,7 @@ from inventory.models import (
 )
 
 from .catalog_forms import StyledFieldsMixin
-from .history_data import historical_positions, ledger_details, prepare_ledger_entry
+from .history_data import historical_positions, ledger_details, position_label, prepare_ledger_entry
 from .queries import confirmed_movements, history_selection, stock_selection
 from .views import permission_required
 
@@ -297,8 +297,8 @@ def export_rows(data, *, allowed, movements):
                 line.stock_after,
                 *equivalent(line.stock_after, line.box_capacity),
                 line.reason or mov.reason or None,
-                position.get("location"),
-                position.get("sector"),
+                position_label(position, "location"),
+                position_label(position, "sector"),
                 mov.correction_of_id,
                 mov.document_number or None,
                 mov.original_label or None,
@@ -346,10 +346,10 @@ def export_rows(data, *, allowed, movements):
                 change.changed_by.username,
                 change.reference.code,
                 change.movement_id,
-                change.before_snapshot.get("location"),
-                change.before_snapshot.get("sector"),
-                change.after_snapshot.get("location"),
-                change.after_snapshot.get("sector"),
+                position_label(change.before_snapshot, "location"),
+                position_label(change.before_snapshot, "sector"),
+                position_label(change.after_snapshot, "location"),
+                position_label(change.after_snapshot, "sector"),
                 change.reason,
                 0,
             ]
@@ -411,6 +411,7 @@ def history_export(request):
             "Código", "Designação registada", "Capacidade", "Localização", "Setor",
             "Caixas introduzidas", "Garrafas soltas", "Contagem física", "Variação",
             "Stock anterior", "Stock final", "Motivo", "Documento original", "Correção de",
+            "Localização anterior", "Setor anterior",
         ]
         for movement in ledger_details(movements, request.user, reference_id).iterator(chunk_size=200):
             prepare_ledger_entry(movement, reference_id=reference_id)
@@ -425,7 +426,8 @@ def history_export(request):
             for line in movement.lines.all() or (None,):
                 attributes = [
                     line.reference.code, line.reference_name, line.box_capacity,
-                    line.history_location, line.history_sector, line.boxes, line.units,
+                    position_label(line.history_position, "location"),
+                    position_label(line.history_position, "sector"), line.boxes, line.units,
                     line.counted_quantity, line.quantity if movement.status == "confirmed" else None,
                     line.stock_before, line.stock_after,
                 ] if line else [None] * 11
@@ -433,6 +435,11 @@ def history_export(request):
                     (line.reason if line else "") or movement.reason,
                     movement.document_number,
                     movement.correction_of.display_number if movement.correction_of_id else None,
+                    *(
+                        "\n".join(position_label(change.before_snapshot, field) for change in line.history_transfers)
+                        if line and line.history_transfers else None
+                        for field in ("location", "sector")
+                    ),
                 ]
 
     try:

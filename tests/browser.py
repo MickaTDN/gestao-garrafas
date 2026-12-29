@@ -608,6 +608,43 @@ class OperationalBrowserTests(StaticLiveServerTestCase):
         expect(page.get_by_text("Origem revista fictícia", exact=True)).to_be_visible()
         self.assert_responsive(page, 390)
 
+    def test_phase4_history_distinguishes_unrecorded_and_confirmed_absent_places(self):
+        from inventory.models import LocationChange, MovementLine
+        from tests.document_fixtures import confirmed_operation
+
+        page = self.page("history", 1366)
+
+        def movements():
+            old = Movement.objects.create(kind="inventory", created_by=self.admin)
+            MovementLine.objects.create(
+                movement=old, reference=self.first, reference_name=self.first.name, quantity=0,
+            )
+            LocationChange.objects.bulk_create([LocationChange(
+                movement=old, reference=self.first, changed_by=self.admin,
+                location_before=self.location, location_after=self.destination,
+            )])
+            old.status = "confirmed"
+            old.save(update_fields=["status"])
+            known = confirmed_operation(
+                self.admin, self.first, kind="inventory", units=15, location=self.destination,
+            )
+            return old.display_number, known.display_number
+
+        old_number, known_number = self.database_call(movements)
+        page.reload()
+        old = page.locator(".movement-details").filter(has_text=old_number)
+        old.locator("summary").press("Enter")
+        expect(old).to_contain_text("Localização desconhecida / Setor desconhecido")
+        expect(old).not_to_contain_text("Sem setor")
+        known = page.locator(".movement-details").filter(has_text=known_number)
+        known.locator("summary").press("Enter")
+        expect(known).to_contain_text(f"{self.location.name} / Sem setor")
+        expect(known).to_contain_text(f"{self.destination.name} / Sem setor")
+        with page.expect_download() as downloaded:
+            page.get_by_role("button", name="Exportar Excel", exact=True).press("Enter")
+        self.assertEqual(downloaded.value.suggested_filename, "gestao-garrafas-history-filtrado.xlsx")
+        self.assert_responsive(page, 1366)
+
     def test_inventory_desktop(self):
         self.inventory_flow(1366)
 
