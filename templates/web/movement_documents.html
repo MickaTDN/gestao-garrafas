@@ -1,0 +1,18 @@
+{% if access.reports_view %}
+  {% for document in movement.documents.all %}
+    {% if document.kind == 'pdf' %}{% include 'web/report_links.html' with pdf=document %}
+    {% elif document.has_file and document.last_check != 'document.integrity_failed' %}
+      <p><a href="{% url 'web:document-content' document.pk %}">Ver assinatura guardada</a> · <a href="{% url 'web:document-content' document.pk %}?download=1">Descarregar assinatura</a></p>
+    {% elif document.last_check == 'document.integrity_failed' %}<p>Assinatura indisponível por falha de integridade.</p>
+    {% else %}<p>Assinatura guardada indisponível.</p>{% endif %}
+  {% endfor %}
+  {% if not movement.history_has_pdf %}
+    {% if movement.exit_pdf_waived or movement.kind == 'entry' and not movement.report_requested and movement.workflow_version %}
+      <p>PDF dispensado na confirmação.</p>
+    {% elif movement.report_requested or movement.kind == 'inventory' or movement.validation == 'signed' %}
+      <p>PDF indisponível. O movimento e a identidade original estão preservados.</p>
+    {% else %}
+      <p>Sem PDF original registado.</p>
+    {% endif %}
+  {% endif %}
+{% endif %}

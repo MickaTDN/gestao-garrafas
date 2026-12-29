@@ -252,7 +252,7 @@ class ConfirmationNumberWebTests(TestCase):
         self.assertContains(response, "confirmada")
         self.assertFalse(draft.documents.exists())
         self.assertContains(self.client.get(reverse("web:history")), official)
-        self.assertNotContains(
-            self.client.get(reverse("web:reports")),
-            reverse("web:operation-detail", args=[draft.pk]),
-        )
+        reports = self.client.get(reverse("web:reports"))
+        self.assertContains(reports, reverse("web:operation-detail", args=[draft.pk]))
+        self.assertContains(reports, "PDF dispensado na confirmação")
+        self.assertNotContains(reports, "Descarregar PDF guardado")

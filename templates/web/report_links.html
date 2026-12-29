@@ -1,5 +1,12 @@
 {% if access.reports_view %}
-{% if pdf.has_file %}<p><a class="btn" target="_blank" rel="noopener" href="{% url 'web:document-content' pdf.pk %}">Abrir / imprimir PDF</a> <a href="{% url 'web:document-content' pdf.pk %}?download=1">Descarregar PDF guardado</a> · {{ pdf.number }}</p>
-{% else %}<p>Ficheiro PDF eliminado · {{ pdf.number }}. Identidade e evidência original preservadas.</p>{% endif %}
-{% if pdf.can_reproduce and pdf.allow_regenerate %}<form method="post" action="{% url 'web:document-regenerate' pdf.pk %}">{% csrf_token %}<button class="btn secondary small">Regenerar PDF {{ pdf.number }}</button></form>{% endif %}
+  {% if pdf.last_check == 'document.integrity_failed' %}
+    <p>PDF indisponível por falha de integridade · {{ pdf.number }}.</p>
+  {% elif pdf.has_file %}
+    <div class="row wrapping"><a class="btn" target="_blank" rel="noopener" href="{% url 'web:document-content' pdf.pk %}">Abrir / imprimir PDF</a><a href="{% url 'web:document-content' pdf.pk %}?download=1">Descarregar PDF guardado</a></div>
+  {% else %}
+    <p>Ficheiro PDF indisponível · {{ pdf.number }}. Identidade e evidência original preservadas.</p>
+  {% endif %}
+  {% if not pdf.has_file and pdf.allow_regenerate %}
+    <form method="post" action="{% url 'web:document-regenerate' pdf.pk %}">{% csrf_token %}<button class="btn secondary small">Regenerar PDF {{ pdf.number }}</button></form>
+  {% endif %}
 {% endif %}

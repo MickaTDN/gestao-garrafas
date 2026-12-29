@@ -11,7 +11,7 @@ CAPABILITIES = {
     "exit": "Registar, conferir e confirmar saídas",
     "inventory": "Realizar inventários e correções",
     "reports_view": "Consultar relatórios autorizados",
-    "reports_manage": "Eliminar e regenerar relatórios autorizados",
+    "reports_manage": "Recuperar relatórios autorizados",
     "catalog_manage": "Gerir referências e alertas",
     "locations_manage": "Gerir localizações e setores",
     "export": "Exportar Stock",

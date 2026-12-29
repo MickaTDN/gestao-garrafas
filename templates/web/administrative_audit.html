@@ -1,0 +1,24 @@
+{% extends 'base.html' %}
+{% block title %}Auditoria administrativa{% endblock %}
+{% block content %}
+<div class="intro"><h1>Auditoria administrativa</h1></div>
+<div class="toolbar"><a class="btn secondary" href="{% url 'web:settings' %}">Voltar às definições</a></div>
+<div class="stack">
+  {% for event in page_obj %}
+    <article class="card stack">
+      <h2>{{ event.action_label }}</h2>
+      <p>{{ event.created_at|date:'d/m/Y H:i' }} · {{ event.actor.username|default:'Sistema' }}</p>
+      {% for label, value in event.identifiers %}<p>{{ label }} {{ value }}</p>{% endfor %}
+      {% if event.before_values or event.after_values %}
+        <div class="grid two">
+          <div><h3>Antes</h3><dl>{% for label, value in event.before_values %}<dt>{{ label }}</dt><dd>{{ value|default_if_none:'—' }}</dd>{% empty %}<dd>—</dd>{% endfor %}</dl></div>
+          <div><h3>Depois</h3><dl>{% for label, value in event.after_values %}<dt>{{ label }}</dt><dd>{{ value|default_if_none:'—' }}</dd>{% empty %}<dd>—</dd>{% endfor %}</dl></div>
+        </div>
+      {% endif %}
+    </article>
+  {% empty %}
+    <p class="card empty">Ainda não existem alterações administrativas registadas.</p>
+  {% endfor %}
+</div>
+{% include 'web/pagination.html' %}
+{% endblock %}

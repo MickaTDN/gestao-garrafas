@@ -1,0 +1,5 @@
+test_stock_dynamic_fragment_searches_only_name_and_keeps_pagination (web.tests_a2.A2WebTests.test_stock_dynamic_fragment_searches_only_name_and_keeps_pagination) ... FAIL
+test_transfers_follow_confirmed_movement_scope_and_standalone_catalogue_permission (web.tests_functional_queries.FunctionalQueriesTests.test_transfers_follow_confirmed_movement_scope_and_standalone_catalogue_permission) ... ERROR
+test_substitute_http_permissions_and_hidden_menus (accounts.tests_profiles.AccessProfileTests.test_substitute_http_permissions_and_hidden_menus) ... FAIL
+Ran 4 tests in 1.844s
+FAILED (failures=3, errors=1)

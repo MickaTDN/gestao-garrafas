@@ -5,10 +5,16 @@ from django.db.models import F, Q
 from django.db.models.functions import Lower
 from django.utils import timezone
 
-from accounts.permissions import capabilities, require_access, visible_movements
-from inventory.models import Movement, Reference
+from accounts.permissions import (
+    HISTORY_CAPABILITIES,
+    OPERATION_CAPABILITIES,
+    capabilities,
+    require_access,
+    visible_movements,
+)
+from inventory.models import Movement, MovementLine, Reference
 
-from .forms import StockListForm
+from .forms import HistoryFilterForm, StockListForm
 
 
 def confirmed_movements(actor):
@@ -22,6 +28,64 @@ def confirmed_today(actor):
         occurred_at__gte=datetime.combine(day, time.min, tzinfo=zone),
         occurred_at__lt=datetime.combine(day + timedelta(days=1), time.min, tzinfo=zone),
     )
+
+
+def history_lines(actor):
+    lines = MovementLine.objects.all()
+    if "catalog_manage" not in capabilities(actor):
+        lines = lines.filter(Q(movement__status="confirmed") | Q(reference__active=True))
+    return lines
+
+
+def history_selection(actor, params, *, documents=False):
+    allowed = capabilities(actor)
+    if documents:
+        require_access(actor, "reports_view")
+    elif not allowed & HISTORY_CAPABILITIES:
+        raise PermissionDenied("O seu perfil não permite consultar movimentos.")
+    own_kinds = allowed & OPERATION_CAPABILITIES
+    form = HistoryFilterForm(params, documents=documents, show_own_states=bool(own_kinds))
+    if not form.is_valid():
+        return form, Movement.objects.none()
+    data = form.cleaned_data
+    status = data["status"] or "confirmed"
+    if status == "confirmed":
+        movements = confirmed_movements(actor)
+    else:
+        movements = Movement.objects.filter(created_by=actor, kind__in=own_kinds, status=status, workflow_version=1)
+    lines = history_lines(actor)
+    if data["kind"] == "correction":
+        movements = movements.filter(correction_of__isnull=False)
+    elif data["kind"]:
+        movements = movements.filter(kind=data["kind"], correction_of__isnull=True)
+    if data["reference"]:
+        lines = lines.filter(reference_id=data["reference"])
+        movements = movements.filter(pk__in=lines.values("movement_id"))
+    if term := data["q"]:
+        match = (
+            Q(person_name__icontains=term) | Q(draft_person_name__icontains=term)
+            | Q(original_label__icontains=term) | Q(document_number__icontains=term)
+            | Q(documents__metadata__report_number__iexact=term)
+        )
+        reference_match = Q(reference_name__icontains=term) | Q(reference__code__icontains=term)
+        if status != "confirmed":
+            reference_match |= Q(reference__active=True, reference__name__icontains=term)
+        match |= Q(pk__in=lines.filter(reference_match).values("movement_id"))
+        number, separator, year = term.lower().removeprefix("mov-").partition("/")
+        if number.isascii() and number.isdigit() and len(number) <= 18:
+            if not separator:
+                match |= Q(pk=int(number))
+            elif year.isascii() and year.isdigit() and len(year) in {2, 4}:
+                digits = int(year)
+                years = [digits] if len(year) == 4 else range(digits or 100, 10000, 100)
+                match |= Q(report_number__number=int(number), report_number__year__in=years)
+        movements = movements.filter(match)
+    if data["start"]:
+        movements = movements.filter(date__gte=data["start"])
+    if data["end"]:
+        movements = movements.filter(date__lte=data["end"])
+    order = ("date", "pk") if data["sort"] == "oldest" else ("-date", "-pk")
+    return form, movements.order_by(*order).distinct()
 
 
 def low_stock(references):

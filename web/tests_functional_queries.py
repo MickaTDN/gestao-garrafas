@@ -114,7 +114,7 @@ class FunctionalQueriesTests(TestCase):
         self.assertEqual(self.request_export("stock").status_code, 403)
 
     def test_transfers_follow_confirmed_movement_scope_and_standalone_catalogue_permission(self):
-        actor = self.custom("inventory-export", ["export", "inventory"])
+        actor = self.custom("inventory-export", ["export", "inventory", "locations_manage"])
         own = confirmed_operation(
             actor, self.active, kind="inventory", units=12, location=self.other_location,
         )
@@ -176,7 +176,7 @@ class FunctionalQueriesTests(TestCase):
         actor = self.custom("detail-without-history", ["stock_view"])
         self.client.force_login(actor)
         detail = reverse("web:reference-detail", args=[self.active.pk])
-        history = reverse("web:history") + f"?q={self.active.code}"
+        history = reverse("web:history") + f"?reference={self.active.pk}"
         self.assertNotContains(self.client.get(detail), "Consultar histórico")
         self.assertEqual(self.client.get(history).status_code, 403)
         for actor in (self.custom("detail-with-own-history", ["stock_view", "entry"]), self.viewer):

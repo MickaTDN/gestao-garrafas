@@ -9,7 +9,7 @@ from django.db.models.deletion import ProtectedError
 
 from accounts.permissions import require_access
 
-from .models import AuditEvent, Location, LocationChange, Reference, Sector
+from .models import AuditEvent, Location, LocationChange, Movement, Reference, Sector
 
 
 def catalogue_lock():
@@ -195,17 +195,29 @@ def save_location(*, actor, data, location_id=None):
     location = (
         Location.objects.select_for_update().get(pk=location_id) if location_id else Location()
     )
-    before = {"name": location.name} if location.pk else None
+    before = {"name": location.name, "active": location.active} if location.pk else None
     name = _name(data["name"])
     if Location.objects.filter(name__iexact=name).exclude(pk=location.pk).exists():
         raise ValidationError({"name": "Já existe uma localização com esta designação."})
+    active = location.active if data.get("active") is None else data["active"]
+    if location.pk and location.active and not active and (
+        Reference.objects.filter(Q(location=location) | Q(sector__location=location)).exists()
+        or location.sectors.filter(active=True).exists()
+        or location.planned_lines.filter(movement__status="draft").exists()
+    ):
+        raise ValidationError({"active": "A localização está em utilização. Verifique as referências, setores ativos e operações em curso."})
     location.name = name
+    location.active = active
     location.full_clean()
     location.save()
     AuditEvent.objects.create(
         actor=actor,
         action="location.updated" if before else "location.created",
-        details={"location_id": location.pk, "before": before, "after": {"name": name}},
+        details={
+            "location_id": location.pk, "before": before, "after": {"name": name, "active": active},
+            **({"inventory_scopes": {inventory_scope_key(location.pk): True}}
+               if before and before["active"] != active else {}),
+        },
     )
     return location
 
@@ -215,10 +227,19 @@ def save_sector(*, actor, data, sector_id=None):
     require_access(actor, "locations_manage")
     catalogue_lock()
     sector = Sector.objects.select_for_update().get(pk=sector_id) if sector_id else Sector()
-    before = {"name": sector.name, "location_id": sector.location_id} if sector.pk else None
+    before = {"name": sector.name, "location_id": sector.location_id, "active": sector.active} if sector.pk else None
     location = Location.objects.select_for_update().get(pk=data["location"].pk)
+    active = sector.active if data.get("active") is None else data["active"]
+    if active and not location.active:
+        raise ValidationError({"location": "Escolha uma localização ativa para um setor ativo."})
+    if before and before["active"] and not active and (
+        sector.references.exists() or sector.planned_lines.filter(movement__status="draft").exists()
+    ):
+        raise ValidationError({"active": "O setor está em utilização por referências ou operações em curso."})
     if before and before["location_id"] != location.pk:
-        if sector.references.exists() or sector.changes_from.exists() or sector.changes_to.exists():
+        if (sector.references.exists() or sector.changes_from.exists() or sector.changes_to.exists()
+                or sector.planned_lines.exists()
+                or Movement.objects.filter(source_metadata__inventory_area__sector_id=sector.pk).exists()):
             raise ValidationError(
                 {"location": "Não pode mover um setor com referências ou histórico associados."}
             )
@@ -227,6 +248,7 @@ def save_sector(*, actor, data, sector_id=None):
         raise ValidationError({"name": "Já existe um setor com esta designação na localização."})
     sector.name = name
     sector.location = location
+    sector.active = active
     sector.full_clean()
     sector.save()
     AuditEvent.objects.create(
@@ -235,7 +257,11 @@ def save_sector(*, actor, data, sector_id=None):
         details={
             "sector_id": sector.pk,
             "before": before,
-            "after": {"name": name, "location_id": location.pk},
+            "after": {"name": name, "location_id": location.pk, "active": active},
+            **inventory_scope_changes(
+                {inventory_scope_key(before["location_id"], sector.pk)} if before and before["active"] else set(),
+                {inventory_scope_key(location.pk, sector.pk)} if active else set(),
+            ),
         },
     )
     return sector
@@ -250,6 +276,8 @@ def delete_location(*, actor, location_id):
         raise ValidationError(
             "Não pode remover uma localização com referências associadas, mesmo inativas."
         )
+    if Movement.objects.filter(source_metadata__inventory_area__location_id=location.pk).exists():
+        raise ValidationError("Não pode remover uma localização registada no âmbito de um inventário.")
     before = {"location_id": location.pk, "name": location.name}
     try:
         location.sectors.all().delete()
@@ -270,6 +298,8 @@ def delete_sector(*, actor, sector_id):
         raise ValidationError(
             "Não pode remover um setor com referências associadas, mesmo inativas."
         )
+    if Movement.objects.filter(source_metadata__inventory_area__sector_id=sector.pk).exists():
+        raise ValidationError("Não pode remover um setor registado no âmbito de um inventário.")
     before = {"sector_id": sector.pk, "name": sector.name, "location_id": sector.location_id}
     try:
         sector.delete()

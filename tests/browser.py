@@ -545,13 +545,17 @@ class OperationalBrowserTests(StaticLiveServerTestCase):
         self.assertEqual(self.database_call(lambda: AuditEvent.objects.count()), before)
         self.assert_responsive(page, width)
 
-        page.goto(self.live_server_url + reverse("web:document-delete", args=[document.pk]))
-        page.get_by_label("Confirmo a eliminação apenas deste ficheiro PDF.", exact=True).check()
-        page.get_by_role("button", name="Eliminar PDF", exact=True).click()
+        from inventory.reporting import delete_pdf
+
+        old_url = self.live_server_url + reverse("web:document-content", args=[document.pk]) + "eliminar/"
+        self.assertEqual(page.request.get(old_url).status, 404)
+        self.assertEqual(page.request.post(old_url, form={"confirm": "yes"}).status, 404)
+        self.assertEqual(self.database_call(lambda: verified_bytes(document)), original)
+        self.database_call(lambda: delete_pdf(actor=self.admin, document_id=document.pk))
         page.goto(self.live_server_url + reverse("web:history"))
         details = page.locator(".movement-details")
         details.locator("summary").click()
-        self.assertIn("Ficheiro PDF eliminado", details.inner_text())
+        self.assertIn("Ficheiro PDF indisponível", details.inner_text())
         details.get_by_role("button", name=f"Regenerar PDF {document.number}", exact=True).click()
         self.assertIn("Reprodução verificada byte a byte", page.locator("body").inner_text())
         self.assertEqual(self.database_call(lambda: verified_bytes(document)), original)
@@ -563,6 +567,46 @@ class OperationalBrowserTests(StaticLiveServerTestCase):
 
     def test_a2_edit_history_and_pdf_mobile(self):
         self.a2_edit_history_and_pdf(390)
+
+    def test_phase4_history_documents_and_settings_use_authorized_workflows(self):
+        from inventory import catalog
+        from tests.document_fixtures import confirmed_operation
+
+        page = self.page("history", 1366)
+        movement = self.database_call(lambda: confirmed_operation(self.admin, self.first, signed=True))
+        number = self.database_call(lambda: movement.display_number)
+        self.database_call(lambda: catalog.save_location(
+            actor=self.admin, location_id=self.location.pk, data={"name": "Origem revista fictícia"},
+        ))
+        search = page.get_by_label("Referência, código, pessoa, documento ou movimento", exact=True)
+        search.fill(number)
+        search.press("Enter")
+        entry = page.locator(".movement-details")
+        expect(entry).to_have_count(1)
+        entry.locator("summary").press("Enter")
+        expect(entry).to_contain_text(self.location.name)
+        expect(entry).not_to_contain_text("Origem revista fictícia")
+        expect(entry.get_by_role("link", name="Descarregar assinatura", exact=True)).to_be_visible()
+        with page.expect_download() as downloaded:
+            page.get_by_role("button", name="Exportar Excel", exact=True).press("Enter")
+        self.assertEqual(downloaded.value.suggested_filename, "gestao-garrafas-history-filtrado.xlsx")
+        self.assert_responsive(page, 1366)
+
+        page.set_viewport_size({"width": 390, "height": 844})
+        page.goto(self.live_server_url + reverse("web:reports"))
+        expect(page.get_by_role("heading", name="Documentos", exact=True)).to_be_visible()
+        url = page.get_by_role("link", name="Descarregar PDF guardado").get_attribute("href")
+        response = page.request.get(self.live_server_url + url)
+        self.assertTrue(response.body().startswith(b"%PDF"))
+        expect(page.get_by_role("link", name="Eliminar PDF", exact=True)).to_have_count(0)
+        self.assert_responsive(page, 390)
+
+        page.goto(self.live_server_url + reverse("web:settings"))
+        self.assert_responsive(page, 390)
+        page.get_by_role("link", name="Auditoria administrativa", exact=True).press("Enter")
+        expect(page.get_by_role("heading", name="Localização atualizada")).to_be_visible()
+        expect(page.get_by_text("Origem revista fictícia", exact=True)).to_be_visible()
+        self.assert_responsive(page, 390)
 
     def test_inventory_desktop(self):
         self.inventory_flow(1366)

@@ -5,7 +5,7 @@ import io
 from django import forms
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Prefetch, Q
 from django.http import HttpResponse, HttpResponseBadRequest
 from django.shortcuts import render
 from django.views.decorators.http import require_GET
@@ -13,10 +13,19 @@ from openpyxl import Workbook
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 
 from accounts.permissions import HISTORY_CAPABILITIES, capabilities
-from inventory.models import AuditEvent, Location, LocationChange, MovementLine, Reference, Sector
+from inventory.models import (
+    AuditEvent,
+    Document,
+    Location,
+    LocationChange,
+    MovementLine,
+    Reference,
+    Sector,
+)
 
 from .catalog_forms import StyledFieldsMixin
-from .queries import confirmed_movements, stock_selection
+from .history_data import historical_positions, ledger_details, prepare_ledger_entry
+from .queries import confirmed_movements, history_selection, stock_selection
 from .views import permission_required
 
 DATASETS = {
@@ -215,6 +224,10 @@ def export_rows(data, *, allowed, movements):
                 "target_location",
                 "target_sector",
             )
+            .prefetch_related(
+                Prefetch("movement__documents", queryset=Document.objects.only("movement_id", "kind", "metadata")),
+                "movement__location_changes__reference",
+            )
             .order_by("movement__date", "movement_id", "reference__code"),
             {**data, "q": ""},
             "reference__",
@@ -258,15 +271,20 @@ def export_rows(data, *, allowed, movements):
             "Lote Excel",
             "Coluna Excel",
         ]
-        for line in lines.iterator():
+        last_movement, positions = None, {}
+        for line in lines.iterator(chunk_size=200):
             mov = line.movement
+            if mov.pk != last_movement:
+                positions = historical_positions(mov)
+                last_movement = mov.pk
+            position = positions.get(line.reference.code, {})
             actor = mov.confirmed_by or mov.created_by
             yield [
                 mov.pk,
                 mov.get_kind_display(),
                 mov.date,
                 mov.occurred_at.isoformat() if mov.occurred_at else None,
-                actor.username if actor else None,
+                mov.source_metadata.get("history_responsible") or (actor.username if actor else None),
                 mov.person_name or (mov.person.name if mov.person else None),
                 line.reference.code,
                 line.reference_name or None,
@@ -279,8 +297,8 @@ def export_rows(data, *, allowed, movements):
                 line.stock_after,
                 *equivalent(line.stock_after, line.box_capacity),
                 line.reason or mov.reason or None,
-                line.target_location.name if line.target_location else None,
-                line.target_sector.name if line.target_sector else None,
+                position.get("location"),
+                position.get("sector"),
                 mov.correction_of_id,
                 mov.document_number or None,
                 mov.original_label or None,
@@ -374,6 +392,51 @@ def stock_export(request):
         return HttpResponseBadRequest("Corrija os filtros da consulta de stock antes de exportar.")
     try:
         return _download(request.user, "stock", reference_rows(references), filtered=True)
+    except ValidationError as error:
+        return HttpResponseBadRequest(" ".join(error.messages))
+
+
+@require_GET
+@transaction.atomic
+@permission_required("export")
+def history_export(request):
+    form, movements = history_selection(request.user, request.GET)
+    if not form.is_valid():
+        return HttpResponseBadRequest("Corrija os filtros do histórico antes de exportar.")
+    reference_id = form.cleaned_data["reference"]
+
+    def rows():
+        yield [
+            "Movimento", "Estado", "Tipo", "Data", "Instante", "Responsável", "Pessoa",
+            "Código", "Designação registada", "Capacidade", "Localização", "Setor",
+            "Caixas introduzidas", "Garrafas soltas", "Contagem física", "Variação",
+            "Stock anterior", "Stock final", "Motivo", "Documento original", "Correção de",
+        ]
+        for movement in ledger_details(movements, request.user, reference_id).iterator(chunk_size=200):
+            prepare_ledger_entry(movement, reference_id=reference_id)
+            actor = movement.confirmed_by or movement.created_by
+            prefix = [
+                movement.display_number, movement.get_status_display(),
+                "Correção" if movement.correction_of_id else movement.get_kind_display(), movement.date,
+                movement.occurred_at.isoformat() if movement.occurred_at else None,
+                movement.source_metadata.get("history_responsible") or (actor.username if actor else None),
+                movement.person_name or movement.draft_person_name or (movement.person.name if movement.person else None),
+            ]
+            for line in movement.lines.all() or (None,):
+                attributes = [
+                    line.reference.code, line.reference_name, line.box_capacity,
+                    line.history_location, line.history_sector, line.boxes, line.units,
+                    line.counted_quantity, line.quantity if movement.status == "confirmed" else None,
+                    line.stock_before, line.stock_after,
+                ] if line else [None] * 11
+                yield prefix + attributes + [
+                    (line.reason if line else "") or movement.reason,
+                    movement.document_number,
+                    movement.correction_of.display_number if movement.correction_of_id else None,
+                ]
+
+    try:
+        return _download(request.user, "history", rows(), filtered=True)
     except ValidationError as error:
         return HttpResponseBadRequest(" ".join(error.messages))
 

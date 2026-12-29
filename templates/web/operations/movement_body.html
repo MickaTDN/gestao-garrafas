@@ -1,5 +1,24 @@
 {% load stock_display %}
-<p>Responsável: {% firstof movement.confirmed_by.username movement.created_by.username 'Não identificado na fonte' %}{% if movement.person %} · Pessoa: {{ movement.person_name|default:movement.person.name }}{% endif %}</p>
-{% if movement.correction_of_id %}<p>Correção de <a href="{% url 'web:operation-detail' movement.correction_of_id %}">{{ movement.correction_of }}</a> · Motivo: {{ movement.reason }}</p>{% endif %}
-<div class="table-wrap"><table><thead><tr><th>Referência</th><th>Caixas / garrafas introduzidas</th><th>Contagem física</th><th>Variação</th><th>Stock antes / após</th><th>Motivo</th></tr></thead><tbody>{% for line in movement.lines.all %}<tr><td>{{ line.reference_name }}</td><td>{{ line.boxes|default_if_none:'—' }} cx / {{ line.units|default_if_none:'—' }} un.<small>Capacidade {{ line.box_capacity|default_if_none:'por definir' }}</small></td><td>{{ line.counted_quantity|default_if_none:'—' }}</td><td>{% if line|annotation_only %}Anotação sem impacto{% else %}{{ line.quantity }}{% endif %}</td><td>{{ line.stock_before|default_if_none:'—' }} / {{ line.stock_after|default_if_none:'—' }}</td><td>{{ line.reason|default:movement.reason|default:'—' }}</td></tr>{% endfor %}</tbody></table></div>
-{% for change in movement.location_changes.all %}<p>Transferência · {{ change.reference.name }}: {% firstof change.before_snapshot.location change.location_before %} / {% firstof change.before_snapshot.sector change.sector_before.name 'sem setor' %} → {% firstof change.after_snapshot.location change.location_after %} / {% firstof change.after_snapshot.sector change.sector_after.name 'sem setor' %} · {{ change.reason }}</p>{% endfor %}
+<p>Responsável: {% firstof movement.source_metadata.history_responsible movement.confirmed_by.username movement.created_by.username 'Não identificado na fonte' %}{% if movement.person or movement.draft_person_name %} · Pessoa: {% firstof movement.person_name movement.person.name movement.draft_person_name %}{% endif %}</p>
+{% if movement.correction_of_id %}<p>Correção do movimento {{ movement.correction_of.display_number }} · Motivo: {{ movement.reason }}</p>{% endif %}
+<div class="table-wrap">
+<table>
+<thead><tr><th>Referência</th><th>Caixas / garrafas introduzidas</th><th>Contagem física</th><th>Variação</th><th>Stock antes / após</th><th>Localização e setor</th><th>Motivo</th></tr></thead>
+<tbody>
+{% for line in movement.lines.all %}
+<tr>
+  <td>{% firstof line.reference_name line.reference.code %}</td>
+  <td>{{ line.boxes|default_if_none:'—' }} cx / {{ line.units|default_if_none:'—' }} un.<small>Capacidade {{ line.box_capacity|default_if_none:'por definir' }}</small></td>
+  <td>{{ line.counted_quantity|default_if_none:'—' }}</td>
+  <td>{% if movement.status != 'confirmed' %}Sem efeito{% elif line|annotation_only %}Anotação sem impacto{% else %}{{ line.quantity|default_if_none:'—' }}{% endif %}</td>
+  <td>{{ line.stock_before|default_if_none:'—' }} / {{ line.stock_after|default_if_none:'—' }}</td>
+  <td>{% if line.history_location %}{{ line.history_location }} / {{ line.history_sector|default:'sem setor' }}{% else %}—{% endif %}</td>
+  <td>{{ line.reason|default:movement.reason|default:'—' }}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+{% for change in movement.history_changes %}
+  <p>Transferência · {{ change.reference.code }}: {{ change.before_snapshot.location|default:'—' }} / {{ change.before_snapshot.sector|default:'sem setor' }} → {{ change.after_snapshot.location|default:'—' }} / {{ change.after_snapshot.sector|default:'sem setor' }} · {{ change.reason }}</p>
+{% endfor %}
